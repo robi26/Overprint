@@ -21,6 +21,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.OpenInFull
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,6 +51,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
@@ -58,6 +67,7 @@ import ch.steigis.overprint.domain.model.MapMetric
 import ch.steigis.overprint.domain.model.TrackPoint
 import ch.steigis.overprint.domain.model.chartValue
 import ch.steigis.overprint.domain.model.formatChartValue
+import ch.steigis.overprint.domain.model.mapValue
 import ch.steigis.overprint.domain.model.shortTitle
 import ch.steigis.overprint.domain.model.unit
 import ch.steigis.overprint.domain.stats.HistogramBin
@@ -93,22 +103,6 @@ fun metricColor(t: Float): Color {
     val g = if (clamped < 0.5f) 0.85f else 1f - (clamped - 0.5f) * 1.6f
     val b = if (clamped < 0.5f) 1f - clamped * 1.4f else 0.15f
     return Color(r.coerceIn(0f, 1f), g.coerceIn(0f, 1f), b.coerceIn(0f, 1f))
-}
-
-fun TrackPoint.valueOf(metric: MapMetric): Double? = when (metric) {
-    MapMetric.HEART_RATE -> heartRate
-    MapMetric.SPEED -> speedMps
-    MapMetric.POWER -> power
-    MapMetric.CADENCE -> cadence
-    MapMetric.ELEVATION -> altitudeMeters
-    MapMetric.GRADE -> gradePercent
-    MapMetric.TEMPERATURE -> temperatureC
-    MapMetric.RESPIRATION -> respirationRate
-    MapMetric.STEP_LENGTH -> stepLengthMm
-    MapMetric.VERTICAL_OSC -> verticalOscillationMm
-    MapMetric.GROUND_CONTACT -> stanceTimeMs
-    MapMetric.VERTICAL_RATIO -> verticalRatio
-    MapMetric.BALANCE -> leftRightBalancePercent
 }
 
 fun TrackPoint.valueOf(metric: ChartMetric): Double? = chartValue(metric)
@@ -156,14 +150,19 @@ fun ChartCard(
     }
 }
 
+/**
+ * The metric-coloured track on a street map. [onExpand] makes it a single tap target that opens the
+ * same map full screen (see ActivityMapScreen); panning and pinching work either way.
+ */
 @Composable
 fun GradientTrackMap(
     track: List<TrackPoint>,
     metric: MapMetric,
     modifier: Modifier = Modifier.height(240.dp),
+    onExpand: (() -> Unit)? = null,
 ) {
     val pts = remember(track) { track.filter { it.latitude != null && it.longitude != null } }
-    val values = pts.map { it.valueOf(metric) }
+    val values = pts.map { it.mapValue(metric) }
     val minV = values.filterNotNull().minOrNull() ?: 0.0
     val maxV = values.filterNotNull().maxOrNull() ?: 1.0
     val colors = MaterialTheme.colorScheme
@@ -210,6 +209,20 @@ fun GradientTrackMap(
                     next = next.pan(panChange.x, panChange.y)
                     camera = next
                 }
+            }
+            .pointerInput(onExpand) {
+                // A tap (a gesture without a drag) opens the map full screen.
+                if (onExpand != null) detectTapGestures { onExpand.invoke() }
+            }
+            .semantics {
+                if (onExpand != null) {
+                    role = Role.Button
+                    contentDescription = "Open the map full screen"
+                    onClick(label = "Open the map full screen") {
+                        onExpand.invoke()
+                        true
+                    }
+                }
             },
     ) {
         OsmTileLayer(
@@ -224,7 +237,7 @@ fun GradientTrackMap(
             for (i in 1 until pts.size) {
                 val a = pts[i - 1]
                 val b = pts[i]
-                val v = b.valueOf(metric) ?: a.valueOf(metric)
+                val v = b.mapValue(metric) ?: a.mapValue(metric)
                 val t = if (v == null || maxV == minV) 0.5f else ((v - minV) / (maxV - minV)).toFloat()
                 drawLine(
                     color = metricColor(t),
@@ -247,6 +260,33 @@ fun GradientTrackMap(
             onZoom = { camera = camera.copy(zoom = it) },
             modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
         )
+        if (onExpand != null) {
+            // The whole map is the tap target; this is only the hint that it can be expanded, so it
+            // stays out of the screen reader's way.
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface.copy(alpha = 0.82f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .clearAndSetSemantics {},
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.OpenInFull,
+                    contentDescription = null,
+                    tint = if (dark) Color.White.copy(alpha = 0.9f) else colors.onSurface,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    "Full screen",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (dark) Color.White.copy(alpha = 0.85f) else colors.onSurface,
+                )
+            }
+        }
         Text(
             "Map colour = ${metric.name.lowercase().replace('_', ' ')}",
             style = MaterialTheme.typography.labelSmall,

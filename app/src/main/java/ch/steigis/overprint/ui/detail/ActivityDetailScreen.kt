@@ -39,6 +39,7 @@ import ch.steigis.overprint.domain.model.ChartMetric
 import ch.steigis.overprint.domain.model.Lap
 import ch.steigis.overprint.domain.model.MapMetric
 import ch.steigis.overprint.domain.model.ZoneBucket
+import ch.steigis.overprint.domain.model.availableMapMetrics
 import ch.steigis.overprint.domain.model.chartValue
 import ch.steigis.overprint.domain.model.isCore
 import ch.steigis.overprint.domain.model.shortTitle
@@ -48,7 +49,6 @@ import ch.steigis.overprint.domain.stats.StatsEngine
 import ch.steigis.overprint.ui.components.ChartCard
 import ch.steigis.overprint.ui.components.GradientTrackMap
 import ch.steigis.overprint.ui.components.TrackChart
-import ch.steigis.overprint.ui.components.valueOf
 
 private enum class DetailTab(val label: String) {
     OVERVIEW("Overview"),
@@ -63,19 +63,15 @@ fun ActivityDetailScreen(
     fmt: Formatters,
     maxHr: Double,
     ftp: Double,
+    mapMetric: MapMetric,
+    onMapMetric: (MapMetric) -> Unit,
+    onOpenMap: () -> Unit,
 ) {
     if (detail == null) {
         Text("Loading…", Modifier.padding(24.dp))
         return
     }
     val act = detail.activity
-    var mapMetric by remember(detail.activity.id) {
-        mutableStateOf(
-            MapMetric.entries.firstOrNull { m ->
-                detail.track.any { it.latitude != null && it.valueOf(m) != null }
-            } ?: MapMetric.HEART_RATE,
-        )
-    }
     var chartMetrics by remember(detail.activity.id) {
         val initial = ChartMetric.entries.firstOrNull { m ->
             m.isCore && detail.track.count { it.chartValue(m) != null } >= 2
@@ -138,7 +134,8 @@ fun ActivityDetailScreen(
                         detail = detail,
                         fmt = fmt,
                         mapMetric = mapMetric,
-                        onMapMetric = { mapMetric = it },
+                        onMapMetric = onMapMetric,
+                        onOpenMap = onOpenMap,
                         chartMetrics = chartMetrics,
                         onChartMetrics = { chartMetrics = it },
                         rolling = rolling,
@@ -159,6 +156,7 @@ private fun OverviewTab(
     fmt: Formatters,
     mapMetric: MapMetric,
     onMapMetric: (MapMetric) -> Unit,
+    onOpenMap: () -> Unit,
     chartMetrics: Set<ChartMetric>,
     onChartMetrics: (Set<ChartMetric>) -> Unit,
     rolling: List<RollingBest>,
@@ -169,9 +167,7 @@ private fun OverviewTab(
     HeroStatCircles(act, fmt)
 
     if (detail.track.any { it.latitude != null }) {
-        val mapMetrics = MapMetric.entries.filter { metric ->
-            detail.track.any { it.latitude != null && it.valueOf(metric) != null }
-        }
+        val mapMetrics = detail.track.availableMapMetrics()
         ChartCard(title = "Map") {
             if (mapMetrics.isNotEmpty()) {
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -184,7 +180,7 @@ private fun OverviewTab(
                     }
                 }
             }
-            GradientTrackMap(detail.track, mapMetric)
+            GradientTrackMap(detail.track, mapMetric, onExpand = onOpenMap)
         }
     }
 
