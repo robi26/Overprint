@@ -59,9 +59,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import ch.steigis.overprint.domain.model.DataSource
+import ch.steigis.overprint.domain.model.MapMetric
+import ch.steigis.overprint.domain.model.defaultMapMetric
 import ch.steigis.overprint.ui.activities.ActivitiesScreen
 import ch.steigis.overprint.ui.calendar.CalendarScreen
 import ch.steigis.overprint.ui.detail.ActivityDetailScreen
+import ch.steigis.overprint.ui.detail.ActivityMapScreen
 import ch.steigis.overprint.ui.health.HealthScreen
 import ch.steigis.overprint.ui.heatmap.HeatmapScreen
 import ch.steigis.overprint.ui.more.MoreScreen
@@ -105,6 +108,12 @@ private fun OverprintNav(
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "activities"
+    val openDetail = state.selected
+    // The metric a map colours the track by: one choice for the card on the overview and for the
+    // full-screen map, starting at the first metric the activity's GPS points actually carry.
+    var mapMetric by rememberSaveable(openDetail?.activity?.id) {
+        mutableStateOf(openDetail?.track.orEmpty().defaultMapMetric())
+    }
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -138,108 +147,111 @@ private fun OverprintNav(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    if (route == "health") {
-                        val oldest = state.dailyHealth.minOfOrNull { it.date }
-                        Column {
-                            Text("Health")
-                            Text(
-                                if (oldest != null) "Since ${formatHealthSince(oldest)}" else "Not synced yet",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+            // The map screen is full screen: no app bar, its overlay carries the back button.
+            if (route != "map") {
+                TopAppBar(
+                    title = {
+                        if (route == "health") {
+                            val oldest = state.dailyHealth.minOfOrNull { it.date }
+                            Column {
+                                Text("Health")
+                                Text(
+                                    if (oldest != null) "Since ${formatHealthSince(oldest)}" else "Not synced yet",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            Text(titles[route] ?: "Overprint")
                         }
-                    } else {
-                        Text(titles[route] ?: "Overprint")
-                    }
-                },
-                navigationIcon = {
-                    if (showBack) {
-                        IconButton(onClick = {
-                            if (route == "detail") viewModel.closeDetail()
-                            nav.popBackStack()
-                        }) {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                    },
+                    navigationIcon = {
+                        if (showBack) {
+                            IconButton(onClick = {
+                                if (route == "detail") viewModel.closeDetail()
+                                nav.popBackStack()
+                            }) {
+                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                            }
                         }
-                    }
-                },
-                actions = {
-                    if (route == "activities") {
-                        IconButton(
-                            onClick = viewModel::refresh,
-                            enabled = !state.garminSync.running,
-                        ) {
+                    },
+                    actions = {
+                        if (route == "activities") {
+                            IconButton(
+                                onClick = viewModel::refresh,
+                                enabled = !state.garminSync.running,
+                            ) {
+                                if (state.garminSync.running) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = "Refresh from Garmin")
+                                }
+                            }
+                        }
+                        if (route == "health") {
+                            TextButton(
+                                onClick = viewModel::loadHealthHistory,
+                                enabled = state.settings.hasGarminCredentials && !state.garminSync.running,
+                            ) {
+                                if (state.garminSync.running) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Text("Load 90 days")
+                                }
+                            }
+                        }
+                        val selected = state.selected?.activity
+                        if (route == "detail" && selected != null) {
+                            val fromGarmin = selected.source == DataSource.GARMIN
                             if (state.garminSync.running) {
-                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Outlined.Refresh, contentDescription = "Refresh from Garmin")
+                                CircularProgressIndicator(
+                                    modifier = Modifier.padding(horizontal = 8.dp).size(20.dp),
+                                    strokeWidth = 2.dp,
+                                )
                             }
-                        }
-                    }
-                    if (route == "health") {
-                        TextButton(
-                            onClick = viewModel::loadHealthHistory,
-                            enabled = state.settings.hasGarminCredentials && !state.garminSync.running,
-                        ) {
-                            if (state.garminSync.running) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Text("Load 90 days")
-                            }
-                        }
-                    }
-                    val selected = state.selected?.activity
-                    if (route == "detail" && selected != null) {
-                        val fromGarmin = selected.source == DataSource.GARMIN
-                        if (state.garminSync.running) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.padding(horizontal = 8.dp).size(20.dp),
-                                strokeWidth = 2.dp,
-                            )
-                        }
-                        Box {
-                            IconButton(onClick = { detailMenu = true }) {
-                                Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
-                            }
-                            DropdownMenu(expanded = detailMenu, onDismissRequest = { detailMenu = false }) {
-                                if (fromGarmin) {
+                            Box {
+                                IconButton(onClick = { detailMenu = true }) {
+                                    Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
+                                }
+                                DropdownMenu(expanded = detailMenu, onDismissRequest = { detailMenu = false }) {
+                                    if (fromGarmin) {
+                                        DropdownMenuItem(
+                                            text = { Text("Re-sync from Garmin") },
+                                            leadingIcon = { Icon(Icons.Outlined.Sync, contentDescription = null) },
+                                            enabled = !state.garminSync.running,
+                                            onClick = {
+                                                detailMenu = false
+                                                viewModel.resyncActivity(selected.id)
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Download FIT file") },
+                                            leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
+                                            enabled = !state.garminSync.running,
+                                            onClick = {
+                                                detailMenu = false
+                                                fitExportId = selected.id
+                                                fitSaver.launch(fitFileName(selected))
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
-                                        text = { Text("Re-sync from Garmin") },
-                                        leadingIcon = { Icon(Icons.Outlined.Sync, contentDescription = null) },
-                                        enabled = !state.garminSync.running,
+                                        text = { Text("Delete activity") },
+                                        leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
                                         onClick = {
                                             detailMenu = false
-                                            viewModel.resyncActivity(selected.id)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Download FIT file") },
-                                        leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
-                                        enabled = !state.garminSync.running,
-                                        onClick = {
-                                            detailMenu = false
-                                            fitExportId = selected.id
-                                            fitSaver.launch(fitFileName(selected))
+                                            confirmDelete = true
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("Delete activity") },
-                                    leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
-                                    onClick = {
-                                        detailMenu = false
-                                        confirmDelete = true
-                                    },
-                                )
                             }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         },
         bottomBar = {
-            if (route != "detail") {
+            if (route != "detail" && route != "map") {
                 NavigationBar {
                     NavigationBarItem(
                         selected = route == "activities",
@@ -410,7 +422,24 @@ private fun OverprintNav(
                 )
             }
             composable("detail") {
-                ActivityDetailScreen(state.selected, state.fmt, state.settings.maxHeartRate, state.settings.ftpWatts)
+                ActivityDetailScreen(
+                    detail = state.selected,
+                    fmt = state.fmt,
+                    maxHr = state.settings.maxHeartRate,
+                    ftp = state.settings.ftpWatts,
+                    mapMetric = mapMetric,
+                    onMapMetric = { mapMetric = it },
+                    onOpenMap = { nav.navigate("map") { launchSingleTop = true } },
+                )
+            }
+            composable("map") {
+                ActivityMapScreen(
+                    title = state.selected?.activity?.name.orEmpty(),
+                    track = state.selected?.track.orEmpty(),
+                    metric = mapMetric,
+                    onMetric = { mapMetric = it },
+                    onBack = { nav.popBackStack() },
+                )
             }
         }
     }
