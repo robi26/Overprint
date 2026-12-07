@@ -44,6 +44,12 @@ data class DailyHealthEntity(
     val respirationAvg: Double?,
     val respirationMin: Double?,
     val respirationMax: Double?,
+    val hrvLastNight: Double?,
+    val hrvLastNightHigh: Double?,
+    val hrvWeeklyAvg: Double?,
+    val hrvBaselineLow: Double?,
+    val hrvBaselineHigh: Double?,
+    val hrvStatus: String?,
     val updatedAtMillis: Long,
 )
 
@@ -71,6 +77,7 @@ internal fun DailyHealthEntity.toModel() = DailyHealth(
     sleepRemSeconds, sleepAwakeSeconds, intensityModerate, intensityVigorous, stressAvg, stressMax,
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
+    hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
     updatedAtMillis,
 )
 
@@ -80,5 +87,6 @@ internal fun DailyHealth.toEntity() = DailyHealthEntity(
     sleepRemSeconds, sleepAwakeSeconds, intensityModerate, intensityVigorous, stressAvg, stressMax,
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
+    hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
     updatedAtMillis,
 )

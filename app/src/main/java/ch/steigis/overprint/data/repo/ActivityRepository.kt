@@ -336,6 +336,9 @@ class ActivityRepository(
             pullAndStoreHealth(client, start, end, refreshToday = true) { message ->
                 progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
             }
+            backfillHrv(client, before = start) { message ->
+                progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+            }
         }.onFailure { err ->
             warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
         }
@@ -382,6 +385,27 @@ class ActivityRepository(
                 total = stored,
             ),
         )
+    }
+
+    /**
+     * Days stored before the app read HRV have none, and neither the recent sync nor the history
+     * walk returns to them. Fetch their HRV status once, from the oldest stored day up to [before].
+     */
+    private suspend fun backfillHrv(
+        client: GarminClient,
+        before: java.time.LocalDate,
+        onProgress: (String) -> Unit,
+    ) {
+        if (settings.settings.first().hrvBackfilled) return
+        val oldest = db.health().oldestDate()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+        if (oldest != null && oldest.isBefore(before)) {
+            val now = System.currentTimeMillis()
+            client.pullHrvSummaries(oldest, before.minusDays(1), onProgress).forEach { incoming ->
+                val existing = db.health().byDate(incoming.date)?.toModel() ?: return@forEach
+                db.health().upsert(mergeDailyHealth(existing, incoming, overwrite = false).copy(updatedAtMillis = now).toEntity())
+            }
+        }
+        settings.update { it.copy(hrvBackfilled = true) }
     }
 
     private suspend fun pullAndStoreHealth(

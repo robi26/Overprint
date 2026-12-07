@@ -93,6 +93,7 @@ internal fun DaySeriesCharts(
                 stageColors = if (series == HealthSeries.SLEEP) SleepStageColors else emptyList(),
                 referenceY = when (series) {
                     HealthSeries.HEART_RATE -> day.restingHr
+                    HealthSeries.HRV -> day.hrvWeeklyAvg
                     HealthSeries.STEPS, HealthSeries.FLOORS -> goal
                     else -> null
                 },
@@ -106,6 +107,19 @@ internal fun DaySeriesCharts(
                 ) {
                     Text(
                         "Dashed line is resting HR (${fmt.heartRate(day.restingHr)})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (series == HealthSeries.HRV) {
+                val notes = listOfNotNull(
+                    day.hrvWeeklyAvg?.let { "Dashed line is the 7-day average (${formatHrv(it)})" },
+                    hrvBaselineText(day)?.let { "baseline $it" },
+                )
+                if (notes.isNotEmpty()) {
+                    Text(
+                        notes.joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -153,6 +167,7 @@ private val DaySeriesOrder = listOf(
     HealthSeries.FLOORS,
     HealthSeries.BODY_BATTERY,
     HealthSeries.SLEEP,
+    HealthSeries.HRV,
     HealthSeries.STRESS,
     HealthSeries.SPO2,
     HealthSeries.RESPIRATION,
@@ -168,13 +183,14 @@ private val HealthSeries.title: String
         HealthSeries.SPO2 -> "SpO2"
         HealthSeries.RESPIRATION -> "Breathing"
         HealthSeries.FLOORS -> "Floors"
+        HealthSeries.HRV -> "Overnight HRV"
     }
 
 private val HealthSeries.style: TimedChartStyle
     get() = when (this) {
         HealthSeries.STEPS, HealthSeries.FLOORS -> TimedChartStyle.BARS
         HealthSeries.SLEEP -> TimedChartStyle.STAGES
-        HealthSeries.SPO2 -> TimedChartStyle.LINE
+        HealthSeries.SPO2, HealthSeries.HRV -> TimedChartStyle.LINE
         HealthSeries.HEART_RATE, HealthSeries.STRESS, HealthSeries.BODY_BATTERY, HealthSeries.RESPIRATION ->
             TimedChartStyle.AREA
     }
@@ -189,6 +205,7 @@ private val HealthSeries.color: Color
         HealthSeries.SPO2 -> Color(0xFF2AA5C9)
         HealthSeries.RESPIRATION -> Color(0xFF9B7EDE)
         HealthSeries.FLOORS -> Color(0xFFE67E22)
+        HealthSeries.HRV -> HrvColor
     }
 
 private val HealthSeries.fromZero: Boolean
@@ -240,6 +257,11 @@ private fun HealthSeries.headline(
         HealthSeries.SLEEP -> day.sleepSeconds?.let { fmt.duration(it) } ?: "${samples.size} stages"
         HealthSeries.SPO2 -> "${avg.roundToInt()}%"
         HealthSeries.RESPIRATION -> fmt.respiration(avg)
+        HealthSeries.HRV -> listOfNotNull(
+            formatHrv(day.hrvLastNight ?: avg),
+            "high ${formatHrv(day.hrvLastNightHigh ?: max)}",
+            hrvStatusLabel(day.hrvStatus),
+        ).joinToString(" · ")
         HealthSeries.FLOORS -> {
             val count = (day.floorsUp ?: samples.sumOf { it.value }).roundToInt()
             val goal = day.floorsGoal?.roundToInt()?.takeIf { it > 0 }
@@ -250,3 +272,24 @@ private fun HealthSeries.headline(
 
 private fun HealthSeries.subtitle(samples: List<HealthSample>): String? =
     if (samples.size < 2) null else "${samples.size} samples"
+
+internal val HrvColor = Color(0xFF13A89E)
+
+internal fun formatHrv(ms: Double): String = "${ms.roundToInt()} ms"
+
+/** Garmin's personal "balanced" HRV range, when it has one yet. */
+internal fun hrvBaselineText(day: DailyHealth): String? {
+    val low = day.hrvBaselineLow ?: return null
+    val high = day.hrvBaselineHigh ?: return null
+    return "${low.roundToInt()}–${high.roundToInt()} ms"
+}
+
+internal fun hrvStatusLabel(status: String?): String? = when (status?.uppercase()) {
+    null, "" -> null
+    "BALANCED" -> "Balanced"
+    "UNBALANCED" -> "Unbalanced"
+    "LOW" -> "Low"
+    "POOR" -> "Poor"
+    "NONE" -> "No baseline yet"
+    else -> status.lowercase().replaceFirstChar { it.uppercase() }.replace('_', ' ')
+}

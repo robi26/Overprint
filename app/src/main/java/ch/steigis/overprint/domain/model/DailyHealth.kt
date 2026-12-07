@@ -35,5 +35,16 @@ data class DailyHealth(
     val respirationAvg: Double? = null,
     val respirationMin: Double? = null,
     val respirationMax: Double? = null,
+    /** Overnight HRV average (ms) from Garmin's HRV status. */
+    val hrvLastNight: Double? = null,
+    /** Highest 5-minute HRV reading of the night (ms). */
+    val hrvLastNightHigh: Double? = null,
+    /** Garmin's rolling 7-day HRV average (ms). */
+    val hrvWeeklyAvg: Double? = null,
+    /** Lower and upper edge of the personal "balanced" HRV baseline range (ms). */
+    val hrvBaselineLow: Double? = null,
+    val hrvBaselineHigh: Double? = null,
+    /** Garmin's HRV status: BALANCED, UNBALANCED, LOW, POOR or NONE (no baseline yet). */
+    val hrvStatus: String? = null,
     val updatedAtMillis: Long = 0L,
 )

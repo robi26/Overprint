@@ -17,4 +17,7 @@ enum class HealthSeries {
     SPO2,
     RESPIRATION,
     FLOORS,
+
+    /** The overnight 5-minute HRV readings (ms). */
+    HRV,
 }

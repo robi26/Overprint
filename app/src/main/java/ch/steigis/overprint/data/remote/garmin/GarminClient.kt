@@ -288,6 +288,7 @@ class GarminClient {
             absorb(stepsStats(from, to))
             absorb(sleepStats(from, to))
             absorb(floorsStats(from, to))
+            absorb(hrvStats(from, to))
         }
         if (includeDailySummaries) {
             var cursor = start
@@ -342,6 +343,9 @@ class GarminClient {
             if (HealthSeries.FLOORS in wanted) {
                 samples += parseFloorsSeries(healthJson(floorsUrl(date)), date)
             }
+            if (HealthSeries.HRV in wanted) {
+                samples += parseHrvSeries(healthJson(hrvDayUrl(date)), date)
+            }
             if (HealthSeries.BODY_BATTERY in wanted) bodyBatteryDates += date
             cursor = cursor.plusDays(1)
         }
@@ -353,6 +357,21 @@ class GarminClient {
                 .filter { it.date in bodyBatteryDates }
         }
         samples.associateBy { Triple(it.date, it.metric, it.timestampMillis) }.values.toList()
+    }
+
+    /**
+     * Only the nightly HRV status for [start]..[end], for days that were stored before the app
+     * read HRV. Four weeks per request, so even years of history take few calls.
+     */
+    suspend fun pullHrvSummaries(
+        start: LocalDate,
+        end: LocalDate,
+        onProgress: (String) -> Unit = {},
+    ): List<DailyHealth> = withContext(Dispatchers.IO) {
+        healthDateChunks(start, end).flatMap { (from, to) ->
+            onProgress("HRV $from – $to")
+            hrvStats(from, to)
+        }
     }
 
     /**
@@ -394,6 +413,18 @@ class GarminClient {
 
     private fun floorsUrl(date: String): String =
         connectUrl("wellness-service", "wellness", "floorsChartData", "daily", date)
+
+    private fun hrvDayUrl(date: String): String =
+        connectUrl("hrv-service", "hrv", date)
+
+    /**
+     * HRV needs a watch that records it, and Garmin answers other accounts with an error rather
+     * than an empty list, so a failure here must not cost the rest of the health sync.
+     */
+    private fun hrvStats(start: LocalDate, end: LocalDate): List<DailyHealth> {
+        val url = connectUrl("hrv-service", "hrv", "daily", start.toString(), end.toString())
+        return parseHrvSummaries(healthJson(url))
+    }
 
     private fun bodyBatteryUrl(start: LocalDate, end: LocalDate): String =
         connectUrl("wellness-service", "wellness", "bodyBattery", "reports", "daily")
