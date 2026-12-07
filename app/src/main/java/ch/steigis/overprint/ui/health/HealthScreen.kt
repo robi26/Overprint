@@ -177,10 +177,11 @@ fun HealthScreen(
     onHealthDate: (String?) -> Unit,
     onReloadCharts: (String) -> Unit,
     onCheckCharts: (String) -> Unit,
+    onCancelSync: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(HealthTab.DAY) }
     Column(Modifier.fillMaxSize()) {
-        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), onCancel = onCancelSync)
         TabRow(selectedTabIndex = HealthTab.entries.indexOf(tab), divider = {}) {
             HealthTab.entries.forEach { item ->
                 Tab(

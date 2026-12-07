@@ -2,6 +2,7 @@ package ch.steigis.overprint.data.remote.garmin
 
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -30,6 +31,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.util.Locale
@@ -81,6 +83,7 @@ class GarminClient {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
+    @Volatile private var cancelled = false
     private var listUrlTemplate: String? = null
     private var fitUrlTemplate: String? = null
     private var lastRequestedUrl: String = ""
@@ -90,6 +93,25 @@ class GarminClient {
 
     /** Encoded DI OAuth session (access + refresh) stored encrypted so the password can stay unused. */
     val sessionToken: String get() = session.encode()
+
+    /**
+     * Stops this client for good: the request in flight is aborted and every later one fails
+     * at once, both with a [CancellationException], so a blocking download does not hold a
+     * cancelled sync until it finishes.
+     */
+    fun cancel() {
+        cancelled = true
+        htmlClient.dispatcher.cancelAll()
+    }
+
+    private inline fun <T> cancellable(block: () -> T): T {
+        if (cancelled) throw CancellationException("Garmin sync cancelled")
+        return try {
+            block()
+        } catch (err: IOException) {
+            if (cancelled) throw CancellationException("Garmin sync cancelled") else throw err
+        }
+    }
 
     /** Reuse a previously issued bearer/refresh pair instead of replaying the password. */
     fun resumeSession(token: String) {
@@ -815,16 +837,16 @@ class GarminClient {
         return this
     }
 
-    private fun executeRaw(req: Request): Pair<Int, String> {
+    private fun executeRaw(req: Request): Pair<Int, String> = cancellable {
         lastRequestedUrl = req.url.toString()
         htmlClient.newCall(req).execute().use { resp ->
             lastRequestedUrl = resp.request.url.toString()
             val text = resp.body?.string().orEmpty()
-            return resp.code to text
+            resp.code to text
         }
     }
 
-    private fun execute(req: Request, expectJson: Boolean): ByteArray {
+    private fun execute(req: Request, expectJson: Boolean): ByteArray = cancellable {
         lastRequestedUrl = req.url.toString()
         htmlClient.newCall(req).execute().use { resp ->
             lastRequestedUrl = resp.request.url.toString()
@@ -843,7 +865,7 @@ class GarminClient {
                     )
                 }
             }
-            return bytes
+            bytes
         }
     }
 

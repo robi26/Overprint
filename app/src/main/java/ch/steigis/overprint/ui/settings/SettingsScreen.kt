@@ -58,6 +58,7 @@ fun SettingsScreen(
     onGarminPassword: (String) -> Unit,
     onImport: () -> Unit,
     onSyncGarmin: (String, String) -> Unit,
+    onCancelSync: () -> Unit,
     onClearGarmin: () -> Unit,
     onMaxHr: (String) -> Unit,
     onFtp: (String) -> Unit,
@@ -183,7 +184,7 @@ fun SettingsScreen(
         ) {
             Text(if (garminSync.running) "Syncing from Garmin…" else "Refresh from Garmin")
         }
-        GarminSyncStatus(garminSync)
+        GarminSyncStatus(garminSync, onCancel = onCancelSync)
         if (hasStoredGarmin) {
             OutlinedButton(
                 onClick = {
@@ -243,25 +244,38 @@ fun SettingsScreen(
 }
 
 @Composable
-fun GarminSyncStatus(progress: GarminSyncProgress, modifier: Modifier = Modifier) {
+fun GarminSyncStatus(
+    progress: GarminSyncProgress,
+    modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null,
+) {
     val hasContent = progress.running || progress.message.isNotBlank() ||
         !progress.error.isNullOrBlank() || progress.warnings.isNotEmpty()
     if (!hasContent) return
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (progress.running) {
             val fraction = progress.fraction
-            if (fraction != null) {
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    "${progress.current} / ${progress.total}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (fraction != null) {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "${progress.current} / ${progress.total}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                if (onCancel != null) {
+                    TextButton(onClick = onCancel, modifier = Modifier.padding(start = 8.dp)) {
+                        Text("Cancel")
+                    }
+                }
             }
         }
         if (progress.error != null) {

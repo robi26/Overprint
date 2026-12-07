@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.MoreVert
@@ -235,6 +236,16 @@ private fun OverprintNav(
                                             },
                                         )
                                     }
+                                    if (state.garminSync.running) {
+                                        DropdownMenuItem(
+                                            text = { Text("Cancel Garmin download") },
+                                            leadingIcon = { Icon(Icons.Outlined.Close, contentDescription = null) },
+                                            onClick = {
+                                                detailMenu = false
+                                                viewModel.cancelGarminSync()
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Delete activity") },
                                         leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
@@ -335,6 +346,7 @@ private fun OverprintNav(
                         viewModel.open(it)
                         nav.navigate("detail")
                     },
+                    onCancelSync = viewModel::cancelGarminSync,
                 )
             }
             composable("calendar") {
@@ -388,6 +400,7 @@ private fun OverprintNav(
                     onHealthDate = viewModel::setHealthDate,
                     onReloadCharts = viewModel::reloadHealthCharts,
                     onCheckCharts = viewModel::checkHealthCharts,
+                    onCancelSync = viewModel::cancelGarminSync,
                 )
             }
             composable("heatmap") {
@@ -414,6 +427,7 @@ private fun OverprintNav(
                     onGarminPassword = viewModel::setGarminPassword,
                     onImport = { picker.launch(arrayOf("*/*")) },
                     onSyncGarmin = viewModel::saveGarminAndSync,
+                    onCancelSync = viewModel::cancelGarminSync,
                     onClearGarmin = viewModel::clearGarminCredentials,
                     onMaxHr = viewModel::setMaxHr,
                     onFtp = viewModel::setFtp,

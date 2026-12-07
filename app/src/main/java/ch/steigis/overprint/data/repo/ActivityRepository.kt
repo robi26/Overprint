@@ -256,12 +256,25 @@ class ActivityRepository(
         settings.update { it.copy(demoLoaded = false) }
     }
 
+    /** The client of the sync, history load or activity download that holds the sync slot. */
+    @Volatile private var activeSyncClient: GarminClient? = null
+
+    private fun syncClient(): GarminClient = GarminClient().also { activeSyncClient = it }
+
+    /**
+     * Aborts the Garmin request of the running sync. The caller cancels the coroutine too; this
+     * only makes sure a download in flight does not hold it until it finishes.
+     */
+    fun cancelGarminSync() {
+        activeSyncClient?.cancel()
+    }
+
     suspend fun syncGarmin(progress: (GarminSyncProgress) -> Unit = {}) {
         val prefs = settings.settings.first()
         if (!prefs.hasGarminCredentials) {
             error("Enter your Garmin Connect email and password in Settings")
         }
-        val client = GarminClient()
+        val client = syncClient()
         authenticate(client, prefs, progress)
         val skipFetch = (
             db.activities().deletedIds() + db.activities().idsWithTrack()
@@ -302,6 +315,7 @@ class ActivityRepository(
                 )
                 val detail = runCatching { client.downloadFit(summary.externalId) }
                     .getOrElse { err ->
+                        if (err is CancellationException) throw err
                         warnings += "${summary.name}: ${err.message ?: err.javaClass.simpleName}"
                         ActivityDetail(summary.copy(hasTrack = false), emptyList(), emptyList())
                     }
@@ -340,6 +354,7 @@ class ActivityRepository(
                 progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
             }
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
         }
         progress(
@@ -359,7 +374,7 @@ class ActivityRepository(
         if (!prefs.hasGarminCredentials) {
             error("Enter your Garmin Connect email and password in Settings")
         }
-        val client = GarminClient()
+        val client = syncClient()
         authenticate(client, prefs, progress)
         val (start, end) = healthHistoryRange(db.health().oldestDate(), prefs.healthHistoryOldest)
         if (end.isBefore(start)) {
@@ -520,7 +535,7 @@ class ActivityRepository(
         if (!prefs.hasGarminCredentials) {
             error("Enter your Garmin Connect email and password in Settings")
         }
-        val client = GarminClient()
+        val client = syncClient()
         authenticate(client, prefs, progress)
         return existing to client
     }
