@@ -39,6 +39,11 @@ data class AppSettings(
      * Days synced since then get it with the rest of their health.
      */
     val hrvBackfilled: Boolean = false,
+    /**
+     * Whether the days stored before the app read sleep stages, bedtime and wake time have had
+     * their sleep stats fetched again once.
+     */
+    val sleepBackfilled: Boolean = false,
 ) {
     val hasGarminCredentials: Boolean
         get() = garminUsername.isNotBlank() && garminPassword.isNotBlank()
@@ -51,7 +56,8 @@ data class AppSettings(
         "garminEnabled=$garminEnabled, garminUsername=${mask(garminUsername)}, " +
         "garminPassword=${mask(garminPassword)}, garminToken=${mask(garminToken)}, " +
         "maxHeartRate=$maxHeartRate, ftpWatts=$ftpWatts, themeMode=$themeMode, " +
-        "healthHistoryOldest=$healthHistoryOldest, hrvBackfilled=$hrvBackfilled)"
+        "healthHistoryOldest=$healthHistoryOldest, hrvBackfilled=$hrvBackfilled, " +
+        "sleepBackfilled=$sleepBackfilled)"
 
     private fun mask(value: String) = if (value.isBlank()) "<unset>" else "<set>"
 
@@ -101,6 +107,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.THEME] = next.themeMode
             prefs[Keys.HEALTH_HISTORY_OLDEST] = next.healthHistoryOldest
             prefs[Keys.HRV_BACKFILLED] = next.hrvBackfilled
+            prefs[Keys.SLEEP_BACKFILLED] = next.sleepBackfilled
         }
     }
 
@@ -130,6 +137,7 @@ class SettingsStore(private val context: Context) {
         themeMode = this[Keys.THEME] ?: AppSettings.THEME_SYSTEM,
         healthHistoryOldest = this[Keys.HEALTH_HISTORY_OLDEST] ?: "",
         hrvBackfilled = this[Keys.HRV_BACKFILLED] ?: false,
+        sleepBackfilled = this[Keys.SLEEP_BACKFILLED] ?: false,
     )
 
     internal object Keys {
@@ -144,6 +152,7 @@ class SettingsStore(private val context: Context) {
         val THEME = stringPreferencesKey("theme_mode")
         val HEALTH_HISTORY_OLDEST = stringPreferencesKey("health_history_oldest")
         val HRV_BACKFILLED = booleanPreferencesKey("hrv_backfilled")
+        val SLEEP_BACKFILLED = booleanPreferencesKey("sleep_backfilled")
     }
 }
 

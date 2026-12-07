@@ -1,19 +1,14 @@
 package ch.steigis.overprint.ui.health
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import ch.steigis.overprint.domain.format.Formatters
@@ -28,14 +23,6 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private val SleepStageColors = listOf(
-    Color(0xFF24357A),
-    Color(0xFF5B8CFF),
-    Color(0xFF9B7EDE),
-    Color(0xFFF5C56E),
-)
-private val SleepStageNames = listOf("Deep", "Light", "REM", "Awake")
 
 @Composable
 internal fun DaySeriesCharts(
@@ -80,7 +67,7 @@ internal fun DaySeriesCharts(
         ChartCard(
             title = series.title,
             headline = series.headline(day, points, fmt),
-            subtitle = series.subtitle(points),
+            subtitle = if (series == HealthSeries.SLEEP) null else series.subtitle(points),
         ) {
             TimedSeriesChart(
                 points = trend,
@@ -132,31 +119,7 @@ internal fun DaySeriesCharts(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (series == HealthSeries.SLEEP) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SleepStageNames.forEachIndexed { i, name ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(SleepStageColors[i]),
-                            )
-                            Text(
-                                name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
+            if (series == HealthSeries.SLEEP) SleepStageLegend()
         }
     }
 }
@@ -254,7 +217,8 @@ private fun HealthSeries.headline(
         }
         HealthSeries.STRESS -> "${avg.roundToInt()} avg"
         HealthSeries.BODY_BATTERY -> "${samples.last().value.roundToInt()}% · ${min.roundToInt()}–${max.roundToInt()}"
-        HealthSeries.SLEEP -> day.sleepSeconds?.let { fmt.duration(it) } ?: "${samples.size} stages"
+        // The Sleep card above already gives the totals; this one is about when the stages fell.
+        HealthSeries.SLEEP -> sleepWindowText(day) ?: day.sleepSeconds?.let { formatSleepDuration(it) }
         HealthSeries.SPO2 -> "${avg.roundToInt()}%"
         HealthSeries.RESPIRATION -> fmt.respiration(avg)
         HealthSeries.HRV -> listOfNotNull(

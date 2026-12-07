@@ -302,6 +302,7 @@ private fun HealthDayTab(
             }
             if (day != null) {
                 DayHealthCard(day, fmt)
+                DaySleepCard(day)
             } else {
                 Text(
                     if (summaryLoading) "Loading daily totals…"
@@ -440,6 +441,11 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                 }
                 return@forEach
             }
+            if (metric == HealthMetric.SLEEP) {
+                SleepTrendCard(window, range, unit)
+                SleepTimesCard(window, range, unit)
+                return@forEach
+            }
             if (metric == HealthMetric.HRV) {
                 val nightly = trends[metric].orEmpty()
                 if (nightly.isEmpty()) return@forEach
@@ -494,6 +500,96 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
         }
     }
 }
+
+/**
+ * Sleep per night (or per week/month above a month), each bar split into deep, light, REM and
+ * awake. Nights Garmin gave no stage times for show as one plain bar of time asleep.
+ */
+@Composable
+private fun SleepTrendCard(window: List<DailyHealth>, range: HealthRange, unit: String) {
+    // One trend per segment; a night with any sleep is in all five, so they line up by index.
+    val parts = remember(window, range) {
+        (0..SleepStageNames.size).map { k -> healthTrend(window, range) { day -> sleepStackPart(day, k) } }
+    }
+    val asleep = remember(window, range) { healthTrend(window, range) { it.sleepSeconds?.div(3600.0) } }
+    val first = parts.first()
+    if (first.isEmpty()) return
+    val points = first.indices.map { i -> first[i].copy(value = parts.sumOf { it[i].value }) }
+    val stacks = first.indices.map { i -> parts.map { it[i].value } }
+    val unstaged = stacks.any { it.last() > 0.0 }
+    val stageAverages = (0 until 3).map { k -> parts[k].map { it.value }.average() }
+    ChartCard(
+        title = "Sleep",
+        subtitle = buildString {
+            append("${points.size} ${if (points.size == 1) unit else unit + "s"}")
+            if (asleep.isNotEmpty()) append(" · avg ${formatSleepDuration(asleep.map { it.value }.average() * 3600.0)} asleep")
+            if (stacks.any { s -> s.take(3).any { it > 0.0 } }) {
+                append(" · deep ${formatSleepDuration(stageAverages[0] * 3600.0)}")
+                append(" · REM ${formatSleepDuration(stageAverages[2] * 3600.0)}")
+            }
+        },
+    ) {
+        BarChart(
+            points,
+            barColor = SleepUnstagedColor,
+            stacks = stacks,
+            stackColors = SleepStageColors + SleepUnstagedColor,
+            // Hours; the ticks fall on 2.5 h steps, which "%.0f" would round to 3 and 8.
+            yFormatter = { if (it % 1.0 == 0.0) String.format(Locale.US, "%.0f", it) else String.format(Locale.US, "%.1f", it) },
+        )
+        SleepStageLegend(extra = if (unstaged) listOf("No stages" to SleepUnstagedColor) else emptyList())
+        if (unit != "day") {
+            Text(
+                "Bars are ${unit}ly means, in hours",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Hours of segment [k] of a night's sleep bar: the four stages, then sleep without stages. */
+private fun sleepStackPart(day: DailyHealth, k: Int): Double? {
+    val stages = day.sleepStageSeconds()
+    return when {
+        stages != null -> if (k < stages.size) stages[k] / 3600.0 else 0.0
+        day.sleepSeconds != null -> if (k == SleepStageNames.size) day.sleepSeconds / 3600.0 else 0.0
+        else -> null
+    }
+}
+
+/** Bedtime and wake time per night, with the time in bed between them as a band. */
+@Composable
+private fun SleepTimesCard(window: List<DailyHealth>, range: HealthRange, unit: String) {
+    val bedtime = remember(window, range) { healthTrend(window, range) { sleepClockHours(it.sleepStartLocal, it.date) } }
+    val wake = remember(window, range) { healthTrend(window, range) { sleepClockHours(it.sleepEndLocal, it.date) } }
+    if (bedtime.isEmpty() || wake.isEmpty()) return
+    val (yMin, yMax) = remember(bedtime, wake) { sleepClockAxis((bedtime + wake).map { it.value }) }
+    ChartCard(
+        title = "Bedtime & wake",
+        subtitle = buildString {
+            append("${wake.size} ${if (wake.size == 1) unit else unit + "s"}")
+            append(" · avg ${formatClock(bedtime.map { it.value }.average())} – ${formatClock(wake.map { it.value }.average())}")
+        },
+    ) {
+        LineChart(
+            points = wake,
+            lineColor = SleepWakeColor,
+            extra = listOf(ChartLine(bedtime, SleepStageColors[0])),
+            band = bedtime to wake,
+            yMin = yMin,
+            yMax = yMax,
+            yFormatter = ::formatClock,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            val mean = if (unit == "day") "" else " (${unit}ly mean)"
+            Text("Wake$mean", style = MaterialTheme.typography.labelSmall, color = SleepWakeColor)
+            Text("Bedtime$mean", style = MaterialTheme.typography.labelSmall, color = SleepStageColors[0])
+        }
+    }
+}
+
+private val SleepWakeColor = Color(0xFFE0A100)
 
 /**
  * Nightly HRV over the chosen range: the overnight average as the line, Garmin's 7-day average
@@ -756,7 +852,7 @@ private fun HealthMetric.format(value: Double, fmt: Formatters): String = when (
     -> value.roundToInt().toString()
     HealthMetric.DISTANCE -> "${String.format(Locale.US, "%.1f", value)} ${fmt.distanceUnit()}"
     HealthMetric.CALORIES -> fmt.calories(value)
-    HealthMetric.SLEEP -> fmt.duration(value * 3600.0)
+    HealthMetric.SLEEP -> formatSleepDuration(value * 3600.0)
     HealthMetric.HEART_RATE -> fmt.heartRate(value)
     HealthMetric.HRV -> formatHrv(value)
     HealthMetric.SPO2 -> "${value.roundToInt()}%"
@@ -773,12 +869,12 @@ private fun DailyHealth.headline(fmt: Formatters): String? {
         val goal = stepGoal?.roundToInt()
         if (goal != null && goal > 0) "$count / $goal steps" else "$count steps"
     }
-    return stepText ?: sleepSeconds?.let { "Sleep ${fmt.duration(it)}" }
+    return stepText ?: sleepSeconds?.let { "Sleep ${formatSleepDuration(it)}" }
 }
 
 private fun DailyHealth.subtitle(fmt: Formatters): String? {
     val parts = buildList {
-        sleepSeconds?.let { add("Sleep ${fmt.duration(it)}") }
+        sleepSeconds?.let { add("Sleep ${formatSleepDuration(it)}") }
         sleepScore?.let { add("Score ${it.roundToInt()}") }
         restingHr?.let { add("RHR ${it.roundToInt()}") }
         hrvLastNight?.let { add("HRV ${it.roundToInt()}") }

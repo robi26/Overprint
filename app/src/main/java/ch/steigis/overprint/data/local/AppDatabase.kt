@@ -272,7 +272,7 @@ interface ActivityDeviceDao {
         DailyHealthEntity::class, HealthSampleEntity::class, HealthReloadEntity::class,
         SplitEntity::class, ActivityDeviceEntity::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -458,5 +458,14 @@ val MIGRATION_10_11 = object : Migration(10, 11) {
             db.execSQL("ALTER TABLE daily_health ADD COLUMN $column REAL")
         }
         db.execSQL("ALTER TABLE daily_health ADD COLUMN hrvStatus TEXT")
+    }
+}
+
+val MIGRATION_11_12 = object : Migration(11, 12) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepStartLocal INTEGER")
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepEndLocal INTEGER")
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepQuality TEXT")
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepBodyBatteryChange REAL")
     }
 }

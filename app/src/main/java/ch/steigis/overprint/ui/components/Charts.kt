@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -723,6 +724,11 @@ private fun nearest(series: List<Pair<Double, Double>>, x: Double): Pair<Double,
 private fun formatChartTick(metric: ChartMetric, value: Double): String =
     if (metric == ChartMetric.PACE) formatChartValue(metric, value) else formatTick(value)
 
+/**
+ * Vertical bars, one per point. With [stacks], each bar is split into segments, bottom first:
+ * `stacks[i]` holds bar i's segment values (summing to its point's value), drawn in
+ * [stackColors] by position.
+ */
 @Composable
 fun BarChart(
     points: List<TrendPoint>,
@@ -730,6 +736,8 @@ fun BarChart(
     barColor: Color? = null,
     referenceY: Double? = null,
     referenceColor: Color = Color(0xFF24357A),
+    stacks: List<List<Double>>? = null,
+    stackColors: List<Color> = emptyList(),
     yFormatter: (Double) -> String = { String.format(Locale.US, "%.0f", it) },
 ) {
     val colors = MaterialTheme.colorScheme
@@ -761,6 +769,11 @@ fun BarChart(
                     val h = (p.value / maxV * size.height).toFloat()
                     if (h <= 0f) return@forEachIndexed
                     val left = i * slot + (slot - barW) / 2f
+                    val segments = stacks?.getOrNull(i)
+                    if (segments != null) {
+                        drawStackedBar(segments, stackColors, fill, left, barW, maxV, radius)
+                        return@forEachIndexed
+                    }
                     val color = if (referenceY != null && referenceY > 0 && p.value >= referenceY) {
                         Color(0xFF2BB673)
                     } else {
@@ -818,7 +831,9 @@ fun LineChart(
             (0..4).map { yMin + (yMax - yMin) * it / 4.0 }
         } else {
             val pad = ((rawMax - rawMin) * 0.12).coerceAtLeast(if (rawMax == rawMin) 1.0 else 0.0)
-            axisTicks((rawMin - pad).coerceAtLeast(0.0), rawMax + pad, 4, clampZero = rawMin >= 0)
+            // Only data that never goes negative keeps its axis at or above zero.
+            val low = if (rawMin >= 0) (rawMin - pad).coerceAtLeast(0.0) else rawMin - pad
+            axisTicks(low, rawMax + pad, 4, clampZero = rawMin >= 0)
         }
     }
     val minV = ticks.first()
@@ -962,6 +977,8 @@ fun TimedSeriesChart(
         Row(Modifier.fillMaxWidth().height(if (style == TimedChartStyle.STAGES) 132.dp else 180.dp)) {
             AxisLabels(
                 if (yLabels != null) yLabels.reversed() else ticks.reversed().map(yFormatter),
+                // Stage names ("Awake") are wider than numeric ticks.
+                width = if (yLabels != null) 60.dp else 46.dp,
             )
             Canvas(Modifier.weight(1f).fillMaxHeight()) {
                 if (yLabels == null) {
@@ -1060,14 +1077,14 @@ fun TimedSeriesChart(
                 }
             }
         }
-        TimedXLabels(xTickLabels)
+        TimedXLabels(xTickLabels, start = if (yLabels != null) 54.dp else 40.dp)
     }
 }
 
 @Composable
-private fun TimedXLabels(ticks: List<Pair<Float, String>>) {
+private fun TimedXLabels(ticks: List<Pair<Float, String>>, start: Dp = 40.dp) {
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(18.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = start, top = 6.dp).height(18.dp)) {
         ticks.forEach { (frac, label) ->
             Text(
                 label,
@@ -1240,10 +1257,11 @@ internal fun AxisLabels(
     labels: List<String>,
     color: Color = Color.Unspecified,
     alignEnd: Boolean = true,
+    width: Dp = 46.dp,
 ) {
     val labelColor = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else color
     Column(
-        Modifier.width(46.dp).fillMaxHeight().padding(horizontal = 4.dp),
+        Modifier.width(width).fillMaxHeight().padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start,
     ) {
@@ -1265,6 +1283,31 @@ internal fun ChartEmpty(message: String = "No data") {
         contentAlignment = Alignment.Center,
     ) {
         Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** One bar of [BarChart]'s stacked mode: segments bottom up, only the topmost one rounded. */
+private fun DrawScope.drawStackedBar(
+    segments: List<Double>,
+    colors: List<Color>,
+    fallback: Color,
+    left: Float,
+    width: Float,
+    maxV: Double,
+    radius: Float,
+) {
+    val top = segments.indexOfLast { it > 0.0 }
+    var bottom = size.height
+    segments.forEachIndexed { k, value ->
+        if (value <= 0.0) return@forEachIndexed
+        val h = (value / maxV * size.height).toFloat()
+        val color = colors.getOrNull(k) ?: fallback
+        if (k == top) {
+            drawTopRoundedBar(color, left, bottom - h, width, h, radius)
+        } else {
+            drawRect(color, Offset(left, bottom - h), Size(width, h))
+        }
+        bottom -= h
     }
 }
 

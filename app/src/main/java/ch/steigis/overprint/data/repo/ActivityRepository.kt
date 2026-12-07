@@ -359,9 +359,26 @@ class ActivityRepository(
                 pullAndStoreHealth(client, start, end, refreshToday = true) { message ->
                     progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
                 }
-                backfillHrv(client, before = start) { message ->
-                    progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
-                }
+                backfillOnce(
+                    before = start,
+                    done = { it.hrvBackfilled },
+                    markDone = { it.copy(hrvBackfilled = true) },
+                    pull = { from, to ->
+                        client.pullHrvSummaries(from, to) { message ->
+                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                        }
+                    },
+                )
+                backfillOnce(
+                    before = start,
+                    done = { it.sleepBackfilled },
+                    markDone = { it.copy(sleepBackfilled = true) },
+                    pull = { from, to ->
+                        client.pullSleepStats(from, to) { message ->
+                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                        }
+                    },
+                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
@@ -422,21 +439,27 @@ class ActivityRepository(
      * Days stored before the app read HRV have none, and neither the recent sync nor the history
      * walk returns to them. Fetch their HRV status once, from the oldest stored day up to [before].
      */
-    private suspend fun backfillHrv(
-        client: GarminClient,
+    /**
+     * Fills fields a newer app version reads into the days stored before it, once: [pull] fetches
+     * the stored days older than [before] (the recent sync covers the rest) and only empty fields
+     * are filled in. The flag is set only after the pull succeeded, so a failed one retries.
+     */
+    private suspend fun backfillOnce(
         before: java.time.LocalDate,
-        onProgress: (String) -> Unit,
+        done: (AppSettings) -> Boolean,
+        markDone: (AppSettings) -> AppSettings,
+        pull: suspend (java.time.LocalDate, java.time.LocalDate) -> List<DailyHealth>,
     ) {
-        if (settings.settings.first().hrvBackfilled) return
+        if (done(settings.settings.first())) return
         val oldest = db.health().oldestDate()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
         if (oldest != null && oldest.isBefore(before)) {
             val now = System.currentTimeMillis()
-            client.pullHrvSummaries(oldest, before.minusDays(1), onProgress).forEach { incoming ->
+            pull(oldest, before.minusDays(1)).forEach { incoming ->
                 val existing = db.health().byDate(incoming.date)?.toModel() ?: return@forEach
                 db.health().upsert(mergeDailyHealth(existing, incoming, overwrite = false).copy(updatedAtMillis = now).toEntity())
             }
         }
-        settings.update { it.copy(hrvBackfilled = true) }
+        settings.update(markDone)
     }
 
     private suspend fun pullAndStoreHealth(

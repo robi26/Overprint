@@ -396,6 +396,18 @@ class GarminClient {
         }
     }
 
+    /** Nightly sleep stats (stage times, bedtime, wake time, rating) for [start]..[end]. */
+    suspend fun pullSleepStats(
+        start: LocalDate,
+        end: LocalDate,
+        onProgress: (String) -> Unit = {},
+    ): List<DailyHealth> = withContext(Dispatchers.IO) {
+        healthDateChunks(start, end).flatMap { (from, to) ->
+            onProgress("Sleep $from – $to")
+            sleepStats(from, to)
+        }
+    }
+
     /**
      * Ask Garmin to restore one day's offloaded detail charts — the "Reload Chart" button in
      * Garmin Connect. The reload is queued: the curves appear a few minutes later, and Garmin
