@@ -19,7 +19,7 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-private val json = Json { ignoreUnknownKeys = true }
+internal val json = Json { ignoreUnknownKeys = true }
 
 internal const val HEALTH_RECENT_DAYS = 14
 internal const val HEALTH_HISTORY_DAYS = 90
@@ -251,6 +251,7 @@ internal fun mergeDailyHealth(base: DailyHealth, extra: DailyHealth, overwrite: 
         sleepEndLocal = base.sleepEndLocal.pick(extra.sleepEndLocal),
         sleepQuality = base.sleepQuality.pick(extra.sleepQuality),
         sleepBodyBatteryChange = base.sleepBodyBatteryChange.pick(extra.sleepBodyBatteryChange),
+        intensityMinutesGoal = base.intensityMinutesGoal.pick(extra.intensityMinutesGoal),
         updatedAtMillis = maxOf(base.updatedAtMillis, extra.updatedAtMillis),
     )
 }
@@ -272,6 +273,7 @@ internal fun parseDailySummary(body: String): DailyHealth? {
         sleepSeconds = root.num("sleepingSeconds", "sleepDurationInSeconds", "sleepTimeSeconds"),
         intensityModerate = root.num("moderateIntensityMinutes"),
         intensityVigorous = root.num("vigorousIntensityMinutes"),
+        intensityMinutesGoal = root.num("intensityMinutesGoal"),
         stressAvg = root.num("averageStressLevel", "avgStressLevel"),
         stressMax = root.num("maxStressLevel"),
         bodyBatteryCharged = root.num("bodyBatteryChargedValue"),
@@ -597,13 +599,13 @@ private fun DailyHealth.isEmpty(): Boolean = listOf(
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
     hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
-    sleepStartLocal, sleepEndLocal, sleepQuality, sleepBodyBatteryChange,
+    sleepStartLocal, sleepEndLocal, sleepQuality, sleepBodyBatteryChange, intensityMinutesGoal,
 ).all { it == null }
 
-private fun String.jsonObjectOrNull(): JsonObject? =
+internal fun String.jsonObjectOrNull(): JsonObject? =
     runCatching { json.parseToJsonElement(this) }.getOrNull() as? JsonObject
 
-private fun String.jsonElements(vararg keys: String): List<JsonElement> {
+internal fun String.jsonElements(vararg keys: String): List<JsonElement> {
     val root = runCatching { json.parseToJsonElement(this) }.getOrNull() ?: return emptyList()
     return when (root) {
         is JsonArray -> root
@@ -616,16 +618,16 @@ private fun String.jsonElements(vararg keys: String): List<JsonElement> {
     }
 }
 
-private fun JsonObject.obj(vararg keys: String): JsonObject? =
+internal fun JsonObject.obj(vararg keys: String): JsonObject? =
     keys.firstNotNullOfOrNull { (this[it] as? JsonObject) }
 
-private fun JsonObject.str(key: String): String? =
+internal fun JsonObject.str(key: String): String? =
     runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()?.takeIf { it.isNotBlank() && it != "null" }
 
-private fun JsonObject.date(): String? =
+internal fun JsonObject.date(): String? =
     str("calendarDate") ?: str("date") ?: str("day")
 
-private fun JsonObject.num(vararg keys: String): Double? {
+internal fun JsonObject.num(vararg keys: String): Double? {
     keys.forEach { key ->
         val el = this[key] ?: return@forEach
         when (el) {

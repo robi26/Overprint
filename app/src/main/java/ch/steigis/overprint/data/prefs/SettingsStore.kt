@@ -44,6 +44,8 @@ data class AppSettings(
      * their sleep stats fetched again once.
      */
     val sleepBackfilled: Boolean = false,
+    /** Whether the days stored before the app read training metrics have had them fetched once. */
+    val trainingBackfilled: Boolean = false,
 ) {
     val hasGarminCredentials: Boolean
         get() = garminUsername.isNotBlank() && garminPassword.isNotBlank()
@@ -57,7 +59,7 @@ data class AppSettings(
         "garminPassword=${mask(garminPassword)}, garminToken=${mask(garminToken)}, " +
         "maxHeartRate=$maxHeartRate, ftpWatts=$ftpWatts, themeMode=$themeMode, " +
         "healthHistoryOldest=$healthHistoryOldest, hrvBackfilled=$hrvBackfilled, " +
-        "sleepBackfilled=$sleepBackfilled)"
+        "sleepBackfilled=$sleepBackfilled, trainingBackfilled=$trainingBackfilled)"
 
     private fun mask(value: String) = if (value.isBlank()) "<unset>" else "<set>"
 
@@ -108,6 +110,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.HEALTH_HISTORY_OLDEST] = next.healthHistoryOldest
             prefs[Keys.HRV_BACKFILLED] = next.hrvBackfilled
             prefs[Keys.SLEEP_BACKFILLED] = next.sleepBackfilled
+            prefs[Keys.TRAINING_BACKFILLED] = next.trainingBackfilled
         }
     }
 
@@ -138,6 +141,7 @@ class SettingsStore(private val context: Context) {
         healthHistoryOldest = this[Keys.HEALTH_HISTORY_OLDEST] ?: "",
         hrvBackfilled = this[Keys.HRV_BACKFILLED] ?: false,
         sleepBackfilled = this[Keys.SLEEP_BACKFILLED] ?: false,
+        trainingBackfilled = this[Keys.TRAINING_BACKFILLED] ?: false,
     )
 
     internal object Keys {
@@ -153,6 +157,7 @@ class SettingsStore(private val context: Context) {
         val HEALTH_HISTORY_OLDEST = stringPreferencesKey("health_history_oldest")
         val HRV_BACKFILLED = booleanPreferencesKey("hrv_backfilled")
         val SLEEP_BACKFILLED = booleanPreferencesKey("sleep_backfilled")
+        val TRAINING_BACKFILLED = booleanPreferencesKey("training_backfilled")
     }
 }
 

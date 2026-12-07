@@ -1118,12 +1118,23 @@ private fun downsampleSeries(points: List<TrendPoint>, max: Int = 500): List<Tre
     return List(max) { i -> points[(i * step).roundToInt().coerceIn(0, points.lastIndex)] }
 }
 
-private fun xLabelIndices(size: Int): List<Int> {
+internal fun xLabelIndices(size: Int): List<Int> {
     if (size <= 0) return emptyList()
     if (size == 1) return listOf(0)
     if (size <= 7) return List(size) { it }
     val last = size - 1
-    return (0 until 5).map { ((it * last) / 4.0).roundToInt() }.distinct()
+    val step = last / 4.0
+    // Rounding can put two of the five labels on neighbouring points (8 points: 0, 2, 4, 5, 7),
+    // where they overlap; keep only labels at least most of a step apart.
+    val kept = mutableListOf<Int>()
+    (0 until 5).map { (it * step).roundToInt() }.forEach { i ->
+        val previous = kept.lastOrNull()
+        when {
+            previous == null || i - previous >= step * 0.75 -> kept += i
+            i == last -> kept[kept.lastIndex] = last
+        }
+    }
+    return kept
 }
 
 @Composable

@@ -19,6 +19,7 @@ import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
+import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
 import ch.steigis.overprint.domain.model.HealthSeries
@@ -394,6 +395,64 @@ class GarminClient {
             onProgress("HRV $from – $to")
             hrvStats(from, to)
         }
+    }
+
+    /**
+     * Training metrics for [start]..[end]. VO2 max and race predictions come as ranges. Training
+     * status, load and fitness age have no range endpoint, so they cost one request per day:
+     * status only for the days [statusFor] picks, fitness age only for those [fitnessAgeFor]
+     * picks. Today's status comes from the aggregated endpoint, which adds the load focus. Days
+     * whose per-day requests were made come back with [DailyTraining.dayFetched] set, even when
+     * Garmin had nothing for them, so they are not asked again. Errors other than an expired
+     * session or a rate limit leave the metric out instead of failing the sync.
+     */
+    suspend fun pullTraining(
+        start: LocalDate,
+        end: LocalDate,
+        statusFor: (String) -> Boolean,
+        fitnessAgeFor: (String) -> Boolean,
+        onProgress: (String) -> Unit = {},
+    ): List<DailyTraining> = withContext(Dispatchers.IO) {
+        val user = displayName()
+        val today = LocalDate.now().toString()
+        val byDate = linkedMapOf<String, DailyTraining>()
+        fun absorb(days: List<DailyTraining>) {
+            days.forEach { day ->
+                val current = byDate[day.date]
+                byDate[day.date] = if (current == null) day else mergeDailyTraining(current, day, overwrite = false)
+            }
+        }
+        healthDateChunks(start, end).forEach { (from, to) ->
+            onProgress("VO2 max and race predictions $from – $to")
+            absorb(parseVo2MaxDaily(healthJson(connectUrl("metrics-service", "metrics", "maxmet", "daily", from.toString(), to.toString()))))
+            val races = HttpUrl.Builder().scheme("https").host("connectapi.garmin.com")
+                .addPathSegments("metrics-service/metrics/racepredictions/daily").addPathSegment(user)
+                .addQueryParameter("fromCalendarDate", from.toString())
+                .addQueryParameter("toCalendarDate", to.toString())
+                .build().toString()
+            absorb(parseRacePredictions(healthJson(races)))
+        }
+        var cursor = start
+        while (!cursor.isAfter(end)) {
+            val date = cursor.toString()
+            val status = statusFor(date)
+            val age = fitnessAgeFor(date)
+            if (status || age) {
+                onProgress("Training status $date")
+                val fetched = mutableListOf(DailyTraining(date, dayFetched = true))
+                if (status) {
+                    val kind = if (date == today) "aggregated" else "daily"
+                    parseTrainingStatus(healthJson(connectUrl("metrics-service", "metrics", "trainingstatus", kind, date)), date)
+                        ?.let { fetched += it }
+                }
+                if (age) {
+                    parseFitnessAge(healthJson(connectUrl("fitnessage-service", "fitnessage", date)), date)?.let { fetched += it }
+                }
+                absorb(fetched)
+            }
+            cursor = cursor.plusDays(1)
+        }
+        byDate.values.sortedBy { it.date }
     }
 
     /** Nightly sleep stats (stage times, bedtime, wake time, rating) for [start]..[end]. */

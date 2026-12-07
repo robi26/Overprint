@@ -32,6 +32,8 @@ import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityDevice
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
+import ch.steigis.overprint.data.remote.garmin.mergeDailyTraining
+import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.DataSource
@@ -66,6 +68,10 @@ class ActivityRepository(
     }
 
     val dailyHealth: Flow<List<DailyHealth>> = db.health().observeAll().map { list ->
+        list.map { it.toModel() }
+    }
+
+    val dailyTraining: Flow<List<DailyTraining>> = db.training().observeAll().map { list ->
         list.map { it.toModel() }
     }
 
@@ -369,6 +375,18 @@ class ActivityRepository(
                         }
                     },
                 )
+                pullAndStoreTraining(client, start, end) { message ->
+                    progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                }
+                if (!settings.settings.first().trainingBackfilled) {
+                    val oldest = db.health().oldestDate()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+                    if (oldest != null && oldest.isBefore(start)) {
+                        pullAndStoreTraining(client, oldest, start.minusDays(1)) { message ->
+                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                        }
+                    }
+                    settings.update { it.copy(trainingBackfilled = true) }
+                }
                 backfillOnce(
                     before = start,
                     done = { it.sleepBackfilled },
@@ -415,6 +433,9 @@ class ActivityRepository(
             val stored = pullAndStoreHealth(client, start, end, refreshToday = false) { message ->
                 progress(GarminSyncProgress(running = true, message = message))
             }
+            pullAndStoreTraining(client, start, end) { message ->
+                progress(GarminSyncProgress(running = true, message = message))
+            }
             // Move the walk back even when Garmin had nothing for the window, otherwise the next
             // press would ask for the same empty range again and never reach further history.
             settings.update { it.copy(healthHistoryOldest = start.toString()) }
@@ -436,9 +457,36 @@ class ActivityRepository(
     }
 
     /**
-     * Days stored before the app read HRV have none, and neither the recent sync nor the history
-     * walk returns to them. Fetch their HRV status once, from the oldest stored day up to [before].
+     * Training metrics for [start]..[end]. The per-day ones (status, load, fitness age) are asked
+     * for once per day, today on every sync; fitness age, which moves slowly, only on Sundays and
+     * today. Older values are kept, today's are replaced.
      */
+    private suspend fun pullAndStoreTraining(
+        client: GarminClient,
+        start: java.time.LocalDate,
+        end: java.time.LocalDate,
+        onProgress: (String) -> Unit,
+    ) {
+        val today = java.time.LocalDate.now().toString()
+        val fetched = db.training().fetchedDates(start.toString(), end.toString()).toSet()
+        fun pending(date: String) = date == today || date !in fetched
+        val days = client.pullTraining(
+            start,
+            end,
+            statusFor = ::pending,
+            fitnessAgeFor = { date ->
+                pending(date) && (date == today || java.time.LocalDate.parse(date).dayOfWeek == java.time.DayOfWeek.SUNDAY)
+            },
+            onProgress = onProgress,
+        )
+        val now = System.currentTimeMillis()
+        days.forEach { incoming ->
+            val existing = db.training().byDate(incoming.date)?.toModel()
+            val merged = if (existing == null) incoming else mergeDailyTraining(existing, incoming, overwrite = incoming.date == today)
+            db.training().upsert(merged.copy(updatedAtMillis = now).toEntity())
+        }
+    }
+
     /**
      * Fills fields a newer app version reads into the days stored before it, once: [pull] fetches
      * the stored days older than [before] (the recent sync covers the rest) and only empty fields

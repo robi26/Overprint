@@ -49,6 +49,7 @@ import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
 import ch.steigis.overprint.data.remote.garmin.healthReloadAction
 import ch.steigis.overprint.domain.format.Formatters
 import ch.steigis.overprint.domain.model.DailyHealth
+import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
@@ -71,9 +72,10 @@ import kotlin.math.roundToInt
 private enum class HealthTab(val label: String) {
     DAY("Day"),
     STATS("Stats"),
+    TRAINING("Training"),
 }
 
-private enum class HealthRange(val label: String) {
+internal enum class HealthRange(val label: String) {
     WEEK("1 week"),
     MONTH("1 month"),
     YEAR("1 year"),
@@ -162,6 +164,7 @@ private val HealthStatsOrder = listOf(
 @Composable
 fun HealthScreen(
     days: List<DailyHealth>,
+    training: List<DailyTraining>,
     samples: List<HealthSample>,
     samplesDate: String?,
     seriesLoading: Boolean,
@@ -198,6 +201,7 @@ fun HealthScreen(
                 onLoadSamples, onHealthDate, onReloadCharts, onCheckCharts,
             )
             HealthTab.STATS -> HealthStatsTab(days, fmt)
+            HealthTab.TRAINING -> TrainingTab(training, days, fmt)
         }
     }
 }
@@ -301,7 +305,7 @@ private fun HealthDayTab(
                 )
             }
             if (day != null) {
-                DayHealthCard(day, fmt)
+                DayHealthCard(day, fmt, restingWeek = restingHrWeekAverage(days, day.date))
                 DaySleepCard(day)
             } else {
                 Text(
@@ -364,11 +368,7 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
     val hrvWeekly = remember(window, range) { healthTrend(window, range) { it.hrvWeeklyAvg } }
     val hrvBaselineLow = remember(window, range) { healthTrend(window, range) { it.hrvBaselineLow } }
     val hrvBaselineHigh = remember(window, range) { healthTrend(window, range) { it.hrvBaselineHigh } }
-    val unit = when (range) {
-        HealthRange.YEAR -> "week"
-        HealthRange.ALL -> "month"
-        else -> "day"
-    }
+    val unit = range.pointUnit
 
     Column(
         Modifier
@@ -377,18 +377,7 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            HealthRange.entries.forEach { item ->
-                FilterChip(
-                    selected = range == item,
-                    onClick = { range = item },
-                    label = { Text(item.label) },
-                )
-            }
-        }
+        HealthRangeChips(range) { range = it }
         if (HealthStatsOrder.filter { it != HealthMetric.HEART_RATE }.all { trends[it].isNullOrEmpty() } && !hasHeartRate) {
             Text(
                 "No health in this range. Load older days if needed.",
@@ -407,6 +396,9 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                         append("$n ${if (n == 1) unit else unit + "s"}")
                         restHr.takeIf { it.isNotEmpty() }?.let {
                             append(" · avg rest ${fmt.heartRate(it.map { p -> p.value }.average())}")
+                        }
+                        window.firstOrNull()?.let { newest -> restingHrWeekAverage(days, newest.date) }?.let {
+                            append(" · last 7 days ${fmt.heartRate(it)}")
                         }
                     },
                 ) {
@@ -500,6 +492,30 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
         }
     }
 }
+
+@Composable
+internal fun HealthRangeChips(range: HealthRange, onRange: (HealthRange) -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        HealthRange.entries.forEach { item ->
+            FilterChip(
+                selected = range == item,
+                onClick = { onRange(item) },
+                label = { Text(item.label) },
+            )
+        }
+    }
+}
+
+/** "day", "week" or "month": what one point of a trend over [range] stands for. */
+internal val HealthRange.pointUnit: String
+    get() = when (this) {
+        HealthRange.YEAR -> "week"
+        HealthRange.ALL -> "month"
+        else -> "day"
+    }
 
 /**
  * Sleep per night (or per week/month above a month), each bar split into deep, light, REM and
@@ -724,8 +740,13 @@ private fun HealthChartReloadCard(
 }
 
 @Composable
-private fun DayHealthCard(day: DailyHealth, fmt: Formatters) {
-    val rows = day.metricRows(fmt)
+private fun DayHealthCard(day: DailyHealth, fmt: Formatters, restingWeek: Double?) {
+    val rows = day.metricRows(fmt).let { rows ->
+        // The 7-day resting HR right after the day's own minimum and maximum.
+        val at = rows.indexOfFirst { it.first == "Max HR" }.let { if (it < 0) rows.size else it + 1 }
+        if (restingWeek == null) rows
+        else rows.take(at) + ("Rest HR 7-day avg" to fmt.heartRate(restingWeek)) + rows.drop(at)
+    }
     ChartCard(
         title = "Daily health",
         headline = day.headline(fmt),
@@ -754,12 +775,15 @@ private fun DayHealthCard(day: DailyHealth, fmt: Formatters) {
 private fun List<DailyHealth>.latestPositive(pick: (DailyHealth) -> Double?): Double? =
     sortedBy { it.date }.mapNotNull(pick).lastOrNull()?.takeIf { it > 0 }
 
-private fun List<DailyHealth>.inRange(range: HealthRange): List<DailyHealth> {
-    val end = mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.maxOrNull()
+private fun List<DailyHealth>.inRange(range: HealthRange): List<DailyHealth> = inRange(range) { it.date }
+
+/** The items of the last [range], counted back from the newest item's date. */
+internal fun <T> List<T>.inRange(range: HealthRange, dateOf: (T) -> String): List<T> {
+    val end = mapNotNull { runCatching { LocalDate.parse(dateOf(it)) }.getOrNull() }.maxOrNull()
         ?: return this
     val start = range.startOn(end) ?: return this
-    return filter { day ->
-        val date = runCatching { LocalDate.parse(day.date) }.getOrNull() ?: return@filter false
+    return filter { item ->
+        val date = runCatching { LocalDate.parse(dateOf(item)) }.getOrNull() ?: return@filter false
         !date.isBefore(start) && !date.isAfter(end)
     }
 }
@@ -775,10 +799,21 @@ private fun healthTrend(
     days: List<DailyHealth>,
     range: HealthRange,
     valueOf: (DailyHealth) -> Double?,
+): List<TrendPoint> = datedTrend(days, range, { it.date }, valueOf)
+
+/**
+ * One point per item with a value, oldest first ([items] come newest first), averaged into weeks
+ * over a year and into months over all time.
+ */
+internal fun <T> datedTrend(
+    items: List<T>,
+    range: HealthRange,
+    dateOf: (T) -> String,
+    valueOf: (T) -> Double?,
 ): List<TrendPoint> {
-    val daily = days.asReversed().mapNotNull { day ->
-        val value = valueOf(day) ?: return@mapNotNull null
-        val date = runCatching { LocalDate.parse(day.date) }.getOrNull() ?: return@mapNotNull null
+    val daily = items.asReversed().mapNotNull { item ->
+        val value = valueOf(item) ?: return@mapNotNull null
+        val date = runCatching { LocalDate.parse(dateOf(item)) }.getOrNull() ?: return@mapNotNull null
         TrendPoint(
             millis = date.toEpochDay() * 86_400_000L,
             value = value,
@@ -839,8 +874,7 @@ private fun HealthMetric.value(day: DailyHealth, fmt: Formatters): Double? = whe
     HealthMetric.HRV -> day.hrvLastNight
     HealthMetric.STRESS -> day.stressAvg
     HealthMetric.BODY_BATTERY -> day.bodyBatteryLatest
-    HealthMetric.INTENSITY -> listOfNotNull(day.intensityModerate, day.intensityVigorous)
-        .takeIf { it.isNotEmpty() }?.sum()
+    HealthMetric.INTENSITY -> day.intensityScore()
     HealthMetric.FLOORS -> day.floorsUp
     HealthMetric.SPO2 -> day.spo2Avg
     HealthMetric.RESPIRATION -> day.respirationAvg
@@ -906,10 +940,7 @@ private fun DailyHealth.metricRows(fmt: Formatters): List<Pair<String, String>> 
     hrvBaselineText(this@metricRows)?.let { add("HRV baseline" to it) }
 }
 
-private fun DailyHealth.intensityMinutes(): Int? {
-    val total = listOfNotNull(intensityModerate, intensityVigorous).sum()
-    return total.takeIf { it > 0 }?.roundToInt()
-}
+private fun DailyHealth.intensityMinutes(): Int? = intensityScore()?.takeIf { it > 0 }?.roundToInt()
 
 private val healthDateFmt: DateTimeFormatter =
     DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(Locale.getDefault())
