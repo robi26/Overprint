@@ -185,7 +185,6 @@ fun GradientTrackMap(
         )
     }
     var mapSize by remember { mutableStateOf(IntSize.Zero) }
-    val cameraState = rememberUpdatedState(camera)
     // On while the double-tap-and-drag zoom runs: panning then stands back for that gesture.
     val dragZoomActive = remember { mutableStateOf(false) }
 
@@ -211,7 +210,9 @@ fun GradientTrackMap(
                 detectTransformGestures { centroid, panChange, zoom, _ ->
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
-                    var next = cameraState.value.zoomBy(zoom, centroid.x, centroid.y, w, h)
+                    // Read the camera itself, not a copy from the last recomposition: several pointer
+                    // events can arrive in between, and each one only carries its own change.
+                    var next = camera.zoomBy(zoom, centroid.x, centroid.y, w, h)
                     // While the double-tap-and-drag zoom runs, that gesture owns the movement.
                     if (!dragZoomActive.value) next = next.pan(panChange.x, panChange.y)
                     camera = next
@@ -222,7 +223,7 @@ fun GradientTrackMap(
                     detectDoubleTapDragZoom(
                         onActive = { dragZoomActive.value = it },
                         onZoom = { factor, focus ->
-                            camera = cameraState.value.zoomBy(
+                            camera = camera.zoomBy(
                                 factor,
                                 focus.x,
                                 focus.y,

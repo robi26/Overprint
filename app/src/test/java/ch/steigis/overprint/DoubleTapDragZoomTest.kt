@@ -18,20 +18,20 @@ class DoubleTapDragZoomTest {
 
     @Test
     fun aDragOfOneViewportHeightIsTwoZoomLevels() {
-        assertEquals(0.25f, dragZoomFactor(height, height), 1e-6f)
-        assertEquals(2f, dragZoomFactor(-height / 2f, height), 1e-6f)
+        assertEquals(4f, dragZoomFactor(height, height), 1e-6f)
+        assertEquals(0.5f, dragZoomFactor(-height / 2f, height), 1e-6f)
     }
 
     @Test
-    fun draggingUpZoomsInAndDraggingDownZoomsOut() {
-        assertTrue(dragZoomFactor(-100f, height) > 1f)
-        assertTrue(dragZoomFactor(100f, height) < 1f)
+    fun draggingDownZoomsInAndDraggingUpZoomsOut() {
+        assertTrue(dragZoomFactor(100f, height) > 1f)
+        assertTrue(dragZoomFactor(-100f, height) < 1f)
         assertEquals(1f, dragZoomFactor(0f, height), 1e-6f)
     }
 
     @Test
     fun theSameDragZoomsFartherOnAShorterViewport() {
-        assertTrue(dragZoomFactor(-100f, 1000f) > dragZoomFactor(-100f, 2000f))
+        assertTrue(dragZoomFactor(100f, 1000f) > dragZoomFactor(100f, 2000f))
     }
 
     @Test
@@ -53,7 +53,7 @@ class DoubleTapDragZoomTest {
 
     @Test
     fun theTappedPointStaysUnderTheFinger() {
-        val zoomed = start.zoomBy(dragZoomFactor(-250f, height), focus.x, focus.y, width, height)
+        val zoomed = start.zoomBy(dragZoomFactor(250f, height), focus.x, focus.y, width, height)
 
         val tapped = start.screenToGeo(focus.x, focus.y, width, height)
         val nowOnScreen = zoomed.geoToScreen(tapped.first, tapped.second, width, height)
