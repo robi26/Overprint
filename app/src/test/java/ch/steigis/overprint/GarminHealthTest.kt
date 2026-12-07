@@ -188,6 +188,7 @@ class GarminHealthTest {
                 HealthSeries.SPO2,
                 HealthSeries.RESPIRATION,
                 HealthSeries.FLOORS,
+                HealthSeries.HRV,
             ),
             healthSeriesToDownload(stored, refreshAll = false),
         )

@@ -272,7 +272,7 @@ interface ActivityDeviceDao {
         DailyHealthEntity::class, HealthSampleEntity::class, HealthReloadEntity::class,
         SplitEntity::class, ActivityDeviceEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -449,5 +449,14 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS index_activity_devices_activityId ON activity_devices(activityId)")
+    }
+}
+
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        listOf("hrvLastNight", "hrvLastNightHigh", "hrvWeeklyAvg", "hrvBaselineLow", "hrvBaselineHigh").forEach { column ->
+            db.execSQL("ALTER TABLE daily_health ADD COLUMN $column REAL")
+        }
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN hrvStatus TEXT")
     }
 }

@@ -34,6 +34,11 @@ data class AppSettings(
      * oldest stored day so a window Garmin answers with nothing still moves the walk back.
      */
     val healthHistoryOldest: String = "",
+    /**
+     * Whether the days stored before the app read HRV have had their HRV status fetched once.
+     * Days synced since then get it with the rest of their health.
+     */
+    val hrvBackfilled: Boolean = false,
 ) {
     val hasGarminCredentials: Boolean
         get() = garminUsername.isNotBlank() && garminPassword.isNotBlank()
@@ -46,7 +51,7 @@ data class AppSettings(
         "garminEnabled=$garminEnabled, garminUsername=${mask(garminUsername)}, " +
         "garminPassword=${mask(garminPassword)}, garminToken=${mask(garminToken)}, " +
         "maxHeartRate=$maxHeartRate, ftpWatts=$ftpWatts, themeMode=$themeMode, " +
-        "healthHistoryOldest=$healthHistoryOldest)"
+        "healthHistoryOldest=$healthHistoryOldest, hrvBackfilled=$hrvBackfilled)"
 
     private fun mask(value: String) = if (value.isBlank()) "<unset>" else "<set>"
 
@@ -95,6 +100,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.FTP] = next.ftpWatts
             prefs[Keys.THEME] = next.themeMode
             prefs[Keys.HEALTH_HISTORY_OLDEST] = next.healthHistoryOldest
+            prefs[Keys.HRV_BACKFILLED] = next.hrvBackfilled
         }
     }
 
@@ -123,6 +129,7 @@ class SettingsStore(private val context: Context) {
         ftpWatts = this[Keys.FTP] ?: 250.0,
         themeMode = this[Keys.THEME] ?: AppSettings.THEME_SYSTEM,
         healthHistoryOldest = this[Keys.HEALTH_HISTORY_OLDEST] ?: "",
+        hrvBackfilled = this[Keys.HRV_BACKFILLED] ?: false,
     )
 
     internal object Keys {
@@ -136,6 +143,7 @@ class SettingsStore(private val context: Context) {
         val FTP = doublePreferencesKey("ftp")
         val THEME = stringPreferencesKey("theme_mode")
         val HEALTH_HISTORY_OLDEST = stringPreferencesKey("health_history_oldest")
+        val HRV_BACKFILLED = booleanPreferencesKey("hrv_backfilled")
     }
 }
 

@@ -24,12 +24,20 @@ private val json = Json { ignoreUnknownKeys = true }
 internal const val HEALTH_RECENT_DAYS = 14
 internal const val HEALTH_HISTORY_DAYS = 90
 
+/**
+ * The curves still to fetch for a day. The overnight HRV readings are only asked for when the
+ * day's summary has an HRV value: without one ([hasHrvSummary] false: no HRV watch, or not worn
+ * that night) there are none, and asking again on every sync and every day opened would only
+ * cost a request each time.
+ */
 internal fun healthSeriesToDownload(
     stored: Set<HealthSeries>,
     refreshAll: Boolean,
+    hasHrvSummary: Boolean = true,
 ): Set<HealthSeries> {
-    if (refreshAll) return HealthSeries.entries.toSet()
-    return HealthSeries.entries.filterNot { it in stored }.toSet()
+    val expected = HealthSeries.entries.filter { it != HealthSeries.HRV || hasHrvSummary }
+    if (refreshAll) return expected.toSet()
+    return expected.filterNot { it in stored }.toSet()
 }
 
 /**
@@ -233,6 +241,15 @@ internal fun mergeDailyHealth(base: DailyHealth, extra: DailyHealth, overwrite: 
         respirationAvg = base.respirationAvg.pick(extra.respirationAvg),
         respirationMin = base.respirationMin.pick(extra.respirationMin),
         respirationMax = base.respirationMax.pick(extra.respirationMax),
+        hrvLastNight = base.hrvLastNight.pick(extra.hrvLastNight),
+        hrvLastNightHigh = base.hrvLastNightHigh.pick(extra.hrvLastNightHigh),
+        hrvWeeklyAvg = base.hrvWeeklyAvg.pick(extra.hrvWeeklyAvg),
+        hrvBaselineLow = base.hrvBaselineLow.pick(extra.hrvBaselineLow),
+        hrvBaselineHigh = base.hrvBaselineHigh.pick(extra.hrvBaselineHigh),
+        hrvStatus = when {
+            overwrite && extra.hrvStatus != null -> extra.hrvStatus
+            else -> base.hrvStatus ?: extra.hrvStatus
+        },
         updatedAtMillis = maxOf(base.updatedAtMillis, extra.updatedAtMillis),
     )
 }
@@ -356,6 +373,51 @@ internal fun parseWellnessStats(body: String): List<DailyHealth> {
         val total = listOfNotNull(day.caloriesActive, day.caloriesBmr).takeIf { it.isNotEmpty() }?.sum()
         if (day.caloriesTotal == null && total != null) day.copy(caloriesTotal = total) else day
     }
+}
+
+/**
+ * Garmin's nightly HRV status, from `hrv-service/hrv/daily/{start}/{end}` (a list under
+ * `hrvSummaries`) or from the single-day `hrv-service/hrv/{date}` (one `hrvSummary`).
+ */
+internal fun parseHrvSummaries(body: String): List<DailyHealth> {
+    val root = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
+    val rows: List<JsonElement> = when (root) {
+        is JsonArray -> root
+        is JsonObject -> (root["hrvSummaries"] as? JsonArray)
+            ?: (root["hrvSummary"] as? JsonObject)?.let { listOf(it) }
+            ?: emptyList()
+        else -> emptyList()
+    }
+    return rows.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val date = o.date() ?: return@mapNotNull null
+        val baseline = o.obj("baseline")
+        DailyHealth(
+            date = date,
+            hrvLastNight = o.num("lastNightAvg")?.takeIf { it > 0 },
+            hrvLastNightHigh = o.num("lastNight5MinHigh")?.takeIf { it > 0 },
+            hrvWeeklyAvg = o.num("weeklyAvg")?.takeIf { it > 0 },
+            hrvBaselineLow = baseline?.num("balancedLow")?.takeIf { it > 0 },
+            hrvBaselineHigh = baseline?.num("balancedUpper")?.takeIf { it > 0 },
+            hrvStatus = o.str("status")?.uppercase(),
+        ).takeUnless { it.isEmpty() }
+    }
+}
+
+/**
+ * The overnight 5-minute HRV readings of `hrv-service/hrv/{date}`, filed under the requested
+ * [date] like the other per-day curves: the callers store and look up samples by that date, so a
+ * different `calendarDate` in the answer would put the night on a day nobody opens.
+ */
+internal fun parseHrvSeries(body: String, date: String): List<HealthSample> {
+    val root = body.jsonObjectOrNull() ?: return emptyList()
+    val readings = root["hrvReadings"] as? JsonArray ?: return emptyList()
+    return readings.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val ts = o.gmtMillis("readingTimeGMT") ?: return@mapNotNull null
+        val value = o.num("hrvValue") ?: return@mapNotNull null
+        ts to value
+    }.sortedBy { it.first }.toSamples(date, HealthSeries.HRV, dropNegative = true)
 }
 
 internal fun parseDisplayName(body: String): String? {
@@ -519,6 +581,7 @@ private fun DailyHealth.isEmpty(): Boolean = listOf(
     sleepRemSeconds, sleepAwakeSeconds, intensityModerate, intensityVigorous, stressAvg, stressMax,
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
+    hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
 ).all { it == null }
 
 private fun String.jsonObjectOrNull(): JsonObject? =

@@ -2,6 +2,7 @@ package ch.steigis.overprint.data.remote.garmin
 
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -30,6 +31,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.util.Locale
@@ -81,6 +83,7 @@ class GarminClient {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
+    @Volatile private var cancelled = false
     private var listUrlTemplate: String? = null
     private var fitUrlTemplate: String? = null
     private var lastRequestedUrl: String = ""
@@ -90,6 +93,25 @@ class GarminClient {
 
     /** Encoded DI OAuth session (access + refresh) stored encrypted so the password can stay unused. */
     val sessionToken: String get() = session.encode()
+
+    /**
+     * Stops this client for good: the request in flight is aborted and every later one fails
+     * at once, both with a [CancellationException], so a blocking download does not hold a
+     * cancelled sync until it finishes.
+     */
+    fun cancel() {
+        cancelled = true
+        htmlClient.dispatcher.cancelAll()
+    }
+
+    private inline fun <T> cancellable(block: () -> T): T {
+        if (cancelled) throw CancellationException("Garmin sync cancelled")
+        return try {
+            block()
+        } catch (err: IOException) {
+            if (cancelled) throw CancellationException("Garmin sync cancelled") else throw err
+        }
+    }
 
     /** Reuse a previously issued bearer/refresh pair instead of replaying the password. */
     fun resumeSession(token: String) {
@@ -288,6 +310,7 @@ class GarminClient {
             absorb(stepsStats(from, to))
             absorb(sleepStats(from, to))
             absorb(floorsStats(from, to))
+            absorb(hrvStats(from, to))
         }
         if (includeDailySummaries) {
             var cursor = start
@@ -342,6 +365,9 @@ class GarminClient {
             if (HealthSeries.FLOORS in wanted) {
                 samples += parseFloorsSeries(healthJson(floorsUrl(date)), date)
             }
+            if (HealthSeries.HRV in wanted) {
+                samples += parseHrvSeries(healthJson(hrvDayUrl(date)), date)
+            }
             if (HealthSeries.BODY_BATTERY in wanted) bodyBatteryDates += date
             cursor = cursor.plusDays(1)
         }
@@ -353,6 +379,21 @@ class GarminClient {
                 .filter { it.date in bodyBatteryDates }
         }
         samples.associateBy { Triple(it.date, it.metric, it.timestampMillis) }.values.toList()
+    }
+
+    /**
+     * Only the nightly HRV status for [start]..[end], for days that were stored before the app
+     * read HRV. Four weeks per request, so even years of history take few calls.
+     */
+    suspend fun pullHrvSummaries(
+        start: LocalDate,
+        end: LocalDate,
+        onProgress: (String) -> Unit = {},
+    ): List<DailyHealth> = withContext(Dispatchers.IO) {
+        healthDateChunks(start, end).flatMap { (from, to) ->
+            onProgress("HRV $from – $to")
+            hrvStats(from, to)
+        }
     }
 
     /**
@@ -394,6 +435,18 @@ class GarminClient {
 
     private fun floorsUrl(date: String): String =
         connectUrl("wellness-service", "wellness", "floorsChartData", "daily", date)
+
+    private fun hrvDayUrl(date: String): String =
+        connectUrl("hrv-service", "hrv", date)
+
+    /**
+     * HRV needs a watch that records it, and Garmin answers other accounts with an error rather
+     * than an empty list, so a failure here must not cost the rest of the health sync.
+     */
+    private fun hrvStats(start: LocalDate, end: LocalDate): List<DailyHealth> {
+        val url = connectUrl("hrv-service", "hrv", "daily", start.toString(), end.toString())
+        return parseHrvSummaries(healthJson(url))
+    }
 
     private fun bodyBatteryUrl(start: LocalDate, end: LocalDate): String =
         connectUrl("wellness-service", "wellness", "bodyBattery", "reports", "daily")
@@ -784,16 +837,16 @@ class GarminClient {
         return this
     }
 
-    private fun executeRaw(req: Request): Pair<Int, String> {
+    private fun executeRaw(req: Request): Pair<Int, String> = cancellable {
         lastRequestedUrl = req.url.toString()
         htmlClient.newCall(req).execute().use { resp ->
             lastRequestedUrl = resp.request.url.toString()
             val text = resp.body?.string().orEmpty()
-            return resp.code to text
+            resp.code to text
         }
     }
 
-    private fun execute(req: Request, expectJson: Boolean): ByteArray {
+    private fun execute(req: Request, expectJson: Boolean): ByteArray = cancellable {
         lastRequestedUrl = req.url.toString()
         htmlClient.newCall(req).execute().use { resp ->
             lastRequestedUrl = resp.request.url.toString()
@@ -812,7 +865,7 @@ class GarminClient {
                     )
                 }
             }
-            return bytes
+            bytes
         }
     }
 

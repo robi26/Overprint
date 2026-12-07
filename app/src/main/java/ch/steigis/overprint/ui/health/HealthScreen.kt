@@ -97,6 +97,7 @@ private enum class HealthMetric(val label: String) {
     SLEEP("Sleep"),
     SLEEP_SCORE("Sleep score"),
     HEART_RATE("Heart rate"),
+    HRV("HRV"),
     STRESS("Stress"),
     BODY_BATTERY("Body battery"),
     INTENSITY("Intensity minutes"),
@@ -108,7 +109,7 @@ private enum class HealthMetric(val label: String) {
     val style: HealthChartStyle
         get() = when (this) {
             STEPS, DISTANCE, CALORIES, SLEEP, INTENSITY, FLOORS -> HealthChartStyle.BARS
-            SLEEP_SCORE, HEART_RATE, STRESS, BODY_BATTERY, SPO2, RESPIRATION -> HealthChartStyle.LINE
+            SLEEP_SCORE, HEART_RATE, HRV, STRESS, BODY_BATTERY, SPO2, RESPIRATION -> HealthChartStyle.LINE
         }
 
     val color: Color
@@ -119,6 +120,7 @@ private enum class HealthMetric(val label: String) {
             SLEEP -> Color(0xFF6C5CE7)
             SLEEP_SCORE -> Color(0xFF9B7EDE)
             HEART_RATE -> Color(0xFFE24B4B)
+            HRV -> HrvColor
             STRESS -> Color(0xFFF5A524)
             BODY_BATTERY -> Color(0xFF2BB673)
             INTENSITY -> Color(0xFFF169EF)
@@ -143,6 +145,7 @@ private enum class HealthMetric(val label: String) {
 
 private val HealthStatsOrder = listOf(
     HealthMetric.HEART_RATE,
+    HealthMetric.HRV,
     HealthMetric.STEPS,
     HealthMetric.FLOORS,
     HealthMetric.BODY_BATTERY,
@@ -174,10 +177,11 @@ fun HealthScreen(
     onHealthDate: (String?) -> Unit,
     onReloadCharts: (String) -> Unit,
     onCheckCharts: (String) -> Unit,
+    onCancelSync: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(HealthTab.DAY) }
     Column(Modifier.fillMaxSize()) {
-        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), onCancel = onCancelSync)
         TabRow(selectedTabIndex = HealthTab.entries.indexOf(tab), divider = {}) {
             HealthTab.entries.forEach { item ->
                 Tab(
@@ -356,6 +360,9 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
     val minHr = remember(window, range) { healthTrend(window, range) { it.minHr } }
     val maxHr = remember(window, range) { healthTrend(window, range) { it.maxHr } }
     val hasHeartRate = restHr.isNotEmpty() || minHr.isNotEmpty() || maxHr.isNotEmpty()
+    val hrvWeekly = remember(window, range) { healthTrend(window, range) { it.hrvWeeklyAvg } }
+    val hrvBaselineLow = remember(window, range) { healthTrend(window, range) { it.hrvBaselineLow } }
+    val hrvBaselineHigh = remember(window, range) { healthTrend(window, range) { it.hrvBaselineHigh } }
     val unit = when (range) {
         HealthRange.YEAR -> "week"
         HealthRange.ALL -> "month"
@@ -433,6 +440,19 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                 }
                 return@forEach
             }
+            if (metric == HealthMetric.HRV) {
+                val nightly = trends[metric].orEmpty()
+                if (nightly.isEmpty()) return@forEach
+                HrvTrendCard(
+                    nightly = nightly,
+                    weekly = hrvWeekly,
+                    baseline = (hrvBaselineLow to hrvBaselineHigh)
+                        .takeIf { it.first.isNotEmpty() && it.second.isNotEmpty() },
+                    latestStatus = window.firstOrNull { it.hrvStatus != null }?.hrvStatus,
+                    unit = unit,
+                )
+                return@forEach
+            }
             val points = trends[metric].orEmpty()
             if (points.isEmpty()) return@forEach
             val average = points.map { it.value }.average()
@@ -470,6 +490,51 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Nightly HRV over the chosen range: the overnight average as the line, Garmin's 7-day average
+ * dashed, and the personal "balanced" baseline as a band, the way Garmin's HRV status shows it.
+ */
+@Composable
+private fun HrvTrendCard(
+    nightly: List<TrendPoint>,
+    weekly: List<TrendPoint>,
+    baseline: Pair<List<TrendPoint>, List<TrendPoint>>?,
+    latestStatus: String?,
+    unit: String,
+) {
+    ChartCard(
+        title = "HRV",
+        subtitle = buildString {
+            append("${nightly.size} ${if (nightly.size == 1) unit else unit + "s"}")
+            append(" · avg ${formatHrv(nightly.map { it.value }.average())}")
+            hrvStatusLabel(latestStatus)?.let { append(" · $it") }
+        },
+    ) {
+        LineChart(
+            points = nightly,
+            lineColor = HrvColor,
+            extra = if (weekly.isNotEmpty()) listOf(ChartLine(weekly, Color(0xFF24357A), dashed = true)) else emptyList(),
+            band = baseline,
+            yFormatter = { String.format(Locale.US, "%.0f", it) },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Above a month the points are weekly or monthly means of Garmin's nightly values.
+            val mean = if (unit == "day") "" else ", ${unit}ly mean"
+            Text("Overnight avg (ms)$mean", style = MaterialTheme.typography.labelSmall, color = HrvColor)
+            if (weekly.isNotEmpty()) {
+                Text("Dashed: 7-day avg$mean", style = MaterialTheme.typography.labelSmall, color = Color(0xFF24357A))
+            }
+            if (baseline != null) {
+                Text(
+                    "Band: baseline",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -675,6 +740,7 @@ private fun HealthMetric.value(day: DailyHealth, fmt: Formatters): Double? = whe
     HealthMetric.SLEEP -> day.sleepSeconds?.div(3600.0)
     HealthMetric.SLEEP_SCORE -> day.sleepScore
     HealthMetric.HEART_RATE -> day.restingHr
+    HealthMetric.HRV -> day.hrvLastNight
     HealthMetric.STRESS -> day.stressAvg
     HealthMetric.BODY_BATTERY -> day.bodyBatteryLatest
     HealthMetric.INTENSITY -> listOfNotNull(day.intensityModerate, day.intensityVigorous)
@@ -692,6 +758,7 @@ private fun HealthMetric.format(value: Double, fmt: Formatters): String = when (
     HealthMetric.CALORIES -> fmt.calories(value)
     HealthMetric.SLEEP -> fmt.duration(value * 3600.0)
     HealthMetric.HEART_RATE -> fmt.heartRate(value)
+    HealthMetric.HRV -> formatHrv(value)
     HealthMetric.SPO2 -> "${value.roundToInt()}%"
     HealthMetric.RESPIRATION -> fmt.respiration(value)
 }
@@ -714,6 +781,7 @@ private fun DailyHealth.subtitle(fmt: Formatters): String? {
         sleepSeconds?.let { add("Sleep ${fmt.duration(it)}") }
         sleepScore?.let { add("Score ${it.roundToInt()}") }
         restingHr?.let { add("RHR ${it.roundToInt()}") }
+        hrvLastNight?.let { add("HRV ${it.roundToInt()}") }
         bodyBatteryLatest?.let { add("BB ${it.roundToInt()}") }
     }
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
@@ -736,6 +804,10 @@ private fun DailyHealth.metricRows(fmt: Formatters): List<Pair<String, String>> 
     }
     spo2Avg?.let { add("SpO2" to "${it.roundToInt()}%") }
     respirationAvg?.let { add("Breathing" to fmt.respiration(it)) }
+    hrvLastNight?.let { add("HRV last night" to formatHrv(it)) }
+    hrvStatusLabel(hrvStatus)?.let { add("HRV status" to it) }
+    hrvWeeklyAvg?.let { add("HRV 7-day avg" to formatHrv(it)) }
+    hrvBaselineText(this@metricRows)?.let { add("HRV baseline" to it) }
 }
 
 private fun DailyHealth.intensityMinutes(): Int? {

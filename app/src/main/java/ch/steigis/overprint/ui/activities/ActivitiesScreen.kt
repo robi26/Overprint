@@ -59,6 +59,7 @@ fun ActivitiesScreen(
     onType: (ActivityType?) -> Unit,
     onYear: (Int?) -> Unit,
     onOpen: (Activity) -> Unit,
+    onCancelSync: () -> Unit,
 ) {
     val listState = rememberLazyListState()
     var wasRefreshing by remember { mutableStateOf(false) }
@@ -91,7 +92,7 @@ fun ActivitiesScreen(
             onYear = onYear,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
-        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp))
+        GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp), onCancel = onCancelSync)
         if (activities.isEmpty()) {
             Box(Modifier.fillMaxSize().weight(1f), contentAlignment = Alignment.Center) {
                 Text("No activities yet.\nOpen Settings to import FIT files or connect Garmin.")

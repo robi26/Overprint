@@ -7,6 +7,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -23,6 +26,7 @@ import ch.steigis.overprint.data.prefs.SettingsStore
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_POLL_DELAYS_MILLIS
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
+import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.repo.ActivityRepository
 import ch.steigis.overprint.domain.format.Formatters
 import ch.steigis.overprint.domain.model.Activity
@@ -32,7 +36,6 @@ import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
-import ch.steigis.overprint.domain.model.HealthSeries
 import ch.steigis.overprint.domain.model.GpsTrack
 import java.time.LocalDate
 import java.util.Calendar
@@ -83,6 +86,9 @@ class AppViewModel(
     private var healthSampleJob: Job? = null
     private var healthSummaryJob: Job? = null
     private var healthReloadJob: Job? = null
+
+    /** The job holding the Garmin sync slot (sync, history load, re-sync or FIT download). */
+    private var garminJob: Job? = null
     private val seriesFetchedDates = mutableSetOf<String>()
     private val summaryFetchedDates = mutableSetOf<String>()
     private val healthSummaryMutex = Mutex()
@@ -177,7 +183,7 @@ class AppViewModel(
 
     /** Downloads the open activity from Garmin again; the detail refreshes when it is stored. */
     fun resyncActivity(id: String) {
-        runGarminAction("Re-sync failed", "Re-syncing activity…") {
+        runGarminAction("Re-sync failed", "Re-syncing activity…", "Re-sync cancelled") {
             val detail = repo.resyncGarminActivity(id) { update -> _state.update { it.copy(garminSync = update) } }
             _state.update { st ->
                 st.copy(
@@ -191,7 +197,7 @@ class AppViewModel(
     /** Fetches the activity's original FIT file from Garmin and writes it to [target]. */
     fun exportFit(id: String, target: Uri) {
         val app = OverprintApp.instance
-        runGarminAction("Download failed", "Downloading FIT file…", onFailure = {
+        runGarminAction("Download failed", "Downloading FIT file…", "FIT download cancelled", onFailure = {
             runCatching { DocumentsContract.deleteDocument(app.contentResolver, target) }
         }) {
             val bytes = repo.garminFitFile(id) { update -> _state.update { it.copy(garminSync = update) } }
@@ -207,6 +213,7 @@ class AppViewModel(
     private fun runGarminAction(
         failureTitle: String,
         startMessage: String,
+        cancelledMessage: String,
         onFailure: suspend () -> Unit = {},
         block: suspend () -> Unit,
     ) {
@@ -215,18 +222,31 @@ class AppViewModel(
         _state.update {
             it.copy(actionError = null, garminSync = GarminSyncProgress(running = true, message = startMessage))
         }
-        viewModelScope.launch {
+        garminJob = viewModelScope.launch {
             syncWakeLock.acquire()
+            var cancelled = false
             try {
                 runCatching { block() }.onFailure { err ->
                     // Clean up even when cancelled, so an export never leaves a half-written file.
                     withContext(NonCancellable + Dispatchers.IO) { onFailure() }
-                    if (err is CancellationException) throw err
+                    // A cancelled request can surface as another error; it is still a cancel.
+                    if (err is CancellationException || !currentCoroutineContext().isActive) {
+                        cancelled = true
+                        currentCoroutineContext().ensureActive()
+                        throw err
+                    }
                     _state.update { it.copy(actionError = ActionError(failureTitle, err.message ?: failureTitle)) }
                 }
             } finally {
                 syncWakeLock.release()
-                _state.update { it.copy(garminSync = GarminSyncProgress()) }
+                // The detail screen shows no progress row, so a cancel is also confirmed with a toast.
+                if (cancelled) Toast.makeText(OverprintApp.instance, cancelledMessage, Toast.LENGTH_SHORT).show()
+                _state.update {
+                    it.copy(
+                        garminSync = if (cancelled) GarminSyncProgress(message = cancelledMessage) else GarminSyncProgress(),
+                        status = if (cancelled) cancelledMessage else it.status,
+                    )
+                }
             }
         }
     }
@@ -259,15 +279,29 @@ class AppViewModel(
     }
 
     fun refresh() {
-        viewModelScope.launch { runGarminSync() }
+        launchGarmin { runGarminSync() }
     }
 
     fun syncGarmin() {
-        viewModelScope.launch { runGarminSync() }
+        launchGarmin { runGarminSync() }
     }
 
     fun loadHealthHistory() {
-        viewModelScope.launch { runHealthHistorySync() }
+        launchGarmin { runHealthHistorySync() }
+    }
+
+    /** Starts [block] in the sync slot unless something already holds it, and remembers its job for [cancelGarminSync]. */
+    private fun launchGarmin(block: suspend () -> Unit) {
+        // The job check covers the moment before [block] has marked the slot as running.
+        if (_state.value.garminSync.running || garminJob?.isActive == true) return
+        garminJob = viewModelScope.launch { block() }
+    }
+
+    /** Stops the running Garmin sync, history load or download. What was stored so far stays. */
+    fun cancelGarminSync() {
+        if (!_state.value.garminSync.running) return
+        repo.cancelGarminSync()
+        garminJob?.cancel()
     }
 
     fun loadHealthSamples(date: String?) {
@@ -282,7 +316,9 @@ class AppViewModel(
             fetchDailyHealthIfMissing(date)
             val samples = withContext(Dispatchers.IO) { repo.healthSamples(date) }
             _state.update { it.copy(healthSamples = samples, healthSamplesDate = date, healthSeriesLoading = false) }
-            val missingSeries = HealthSeries.entries.any { metric -> samples.none { it.metric == metric } }
+            val hasHrv = _state.value.dailyHealth.find { it.date == date }?.hrvLastNight != null
+            val missingSeries = healthSeriesToDownload(emptySet(), refreshAll = false, hasHrvSummary = hasHrv)
+                .any { metric -> samples.none { it.metric == metric } }
             val canFetch = missingSeries &&
                 date !in seriesFetchedDates &&
                 _state.value.settings.hasGarminCredentials &&
@@ -457,6 +493,11 @@ class AppViewModel(
                     _state.update { it.copy(garminSync = update, status = update.message) }
                 }
             }.onFailure { err ->
+                if (err is CancellationException || !currentCoroutineContext().isActive) {
+                    _state.update { it.copy(garminSync = GarminSyncProgress(message = "Sync cancelled"), status = "Sync cancelled") }
+                    currentCoroutineContext().ensureActive()
+                    throw err
+                }
                 val message = err.message ?: "Garmin sync failed"
                 _state.update {
                     it.copy(
@@ -498,6 +539,11 @@ class AppViewModel(
                     _state.update { it.copy(garminSync = update, status = update.message) }
                 }
             }.onFailure { err ->
+                if (err is CancellationException || !currentCoroutineContext().isActive) {
+                    _state.update { it.copy(garminSync = GarminSyncProgress(message = "Loading cancelled"), status = "Loading cancelled") }
+                    currentCoroutineContext().ensureActive()
+                    throw err
+                }
                 val message = err.message ?: "Health history failed"
                 _state.update {
                     it.copy(
@@ -557,7 +603,7 @@ class AppViewModel(
     }
 
     fun saveGarminAndSync(username: String, password: String) {
-        viewModelScope.launch {
+        launchGarmin {
             val trimmed = username.trim()
             settingsStore.update { current ->
                 current.copy(

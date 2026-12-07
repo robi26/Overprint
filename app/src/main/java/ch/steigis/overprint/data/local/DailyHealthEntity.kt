@@ -44,6 +44,12 @@ data class DailyHealthEntity(
     val respirationAvg: Double?,
     val respirationMin: Double?,
     val respirationMax: Double?,
+    val hrvLastNight: Double?,
+    val hrvLastNightHigh: Double?,
+    val hrvWeeklyAvg: Double?,
+    val hrvBaselineLow: Double?,
+    val hrvBaselineHigh: Double?,
+    val hrvStatus: String?,
     val updatedAtMillis: Long,
 )
 
@@ -61,6 +67,9 @@ interface DailyHealthDao {
     @Query("SELECT date FROM daily_health WHERE date BETWEEN :start AND :end")
     suspend fun datesInRange(start: String, end: String): List<String>
 
+    @Query("SELECT date FROM daily_health WHERE date BETWEEN :start AND :end AND hrvLastNight IS NOT NULL")
+    suspend fun datesWithHrv(start: String, end: String): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DailyHealthEntity)
 }
@@ -71,6 +80,7 @@ internal fun DailyHealthEntity.toModel() = DailyHealth(
     sleepRemSeconds, sleepAwakeSeconds, intensityModerate, intensityVigorous, stressAvg, stressMax,
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
+    hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
     updatedAtMillis,
 )
 
@@ -80,5 +90,6 @@ internal fun DailyHealth.toEntity() = DailyHealthEntity(
     sleepRemSeconds, sleepAwakeSeconds, intensityModerate, intensityVigorous, stressAvg, stressMax,
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
+    hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
     updatedAtMillis,
 )
