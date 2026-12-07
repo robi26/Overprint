@@ -100,10 +100,15 @@ internal fun loadFocusLabel(phrase: String?): String? {
  * prediction Garmin Connect shows, so the rolling minimum follows it without the zigzag.
  */
 internal fun rollingMin(values: List<Pair<LocalDate, Double>>, days: Int): List<Pair<LocalDate, Double>> {
-    val sorted = values.sortedBy { it.first }
-    return sorted.map { (date, _) ->
+    // Sliding window over the sorted values: the deque holds the window's candidates for the
+    // minimum in increasing order, so each value goes in and out once.
+    val window = ArrayDeque<Pair<LocalDate, Double>>()
+    return values.sortedBy { it.first }.map { (date, value) ->
+        while (window.isNotEmpty() && window.last().second >= value) window.removeLast()
+        window.addLast(date to value)
         val from = date.minusDays((days - 1).toLong())
-        date to sorted.filter { !it.first.isBefore(from) && !it.first.isAfter(date) }.minOf { it.second }
+        while (window.first().first.isBefore(from)) window.removeFirst()
+        date to window.first().second
     }
 }
 
@@ -414,8 +419,11 @@ private fun RacePredictionsCard(
             (first?.takeIf { it.date != latest.date }?.let { ", change since ${shortDate(it.date)}" } ?: ""),
     ) {
         RaceDistances.forEach { d ->
-            val time = best.getValue(d)[latest.date] ?: return@forEach
-            val before = first?.let { best.getValue(d)[it.date] }
+            // A distance missing on the newest day keeps its own newest value; dates are ISO, so
+            // they compare as strings.
+            val byDate = best.getValue(d)
+            val time = byDate.keys.filter { it <= latest.date }.maxOrNull()?.let(byDate::getValue) ?: return@forEach
+            val before = first?.let { start -> byDate.keys.filter { it >= start.date }.minOrNull()?.let(byDate::getValue) }
             Row(
                 Modifier.fillMaxWidth().padding(top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,

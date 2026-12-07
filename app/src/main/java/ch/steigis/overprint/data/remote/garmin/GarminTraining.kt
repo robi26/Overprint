@@ -4,6 +4,8 @@ import ch.steigis.overprint.domain.model.DailyTraining
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import java.time.DayOfWeek
+import java.time.LocalDate
 
 /**
  * VO2 max over a range (`metrics-service/metrics/maxmet/daily/{start}/{end}`): one entry per day
@@ -148,3 +150,17 @@ private fun DailyTraining.isEmpty(): Boolean = listOf(
     loadAnaerobicTargetMin, loadAnaerobicTargetMax, loadFocusFeedback,
     race5k, race10k, raceHalf, raceMarathon,
 ).all { it == null }
+
+/** Which per-day training requests a sync makes for one day. */
+internal data class TrainingRequests(val status: Boolean, val fitnessAge: Boolean)
+
+/**
+ * Training status and load are asked for once per day ([fetched] holds the days already asked),
+ * and for [today] on every sync, since it changes during the day. Fitness age moves slowly, so of
+ * those days only Sundays and today: one value a week for the trend.
+ */
+internal fun trainingRequestsFor(date: String, today: String, fetched: Set<String>): TrainingRequests {
+    val pending = date == today || date !in fetched
+    val sunday = runCatching { LocalDate.parse(date).dayOfWeek == DayOfWeek.SUNDAY }.getOrDefault(false)
+    return TrainingRequests(status = pending, fitnessAge = pending && (date == today || sunday))
+}

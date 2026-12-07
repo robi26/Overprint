@@ -1125,14 +1125,12 @@ internal fun xLabelIndices(size: Int): List<Int> {
     val last = size - 1
     val step = last / 4.0
     // Rounding can put two of the five labels on neighbouring points (8 points: 0, 2, 4, 5, 7),
-    // where they overlap; keep only labels at least most of a step apart.
+    // where they overlap; keep only labels at least most of a step apart. The last label is always
+    // exactly a step after the fourth, so it is always kept.
     val kept = mutableListOf<Int>()
     (0 until 5).map { (it * step).roundToInt() }.forEach { i ->
         val previous = kept.lastOrNull()
-        when {
-            previous == null || i - previous >= step * 0.75 -> kept += i
-            i == last -> kept[kept.lastIndex] = last
-        }
+        if (previous == null || i - previous >= step * 0.75) kept += i
     }
     return kept
 }

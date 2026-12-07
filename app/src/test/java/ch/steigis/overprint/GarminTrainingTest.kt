@@ -5,6 +5,7 @@ import ch.steigis.overprint.data.remote.garmin.parseFitnessAge
 import ch.steigis.overprint.data.remote.garmin.parseRacePredictions
 import ch.steigis.overprint.data.remote.garmin.parseTrainingStatus
 import ch.steigis.overprint.data.remote.garmin.parseVo2MaxDaily
+import ch.steigis.overprint.data.remote.garmin.trainingRequestsFor
 import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.ui.health.intensityGoal
@@ -17,6 +18,7 @@ import ch.steigis.overprint.ui.components.xLabelIndices
 import ch.steigis.overprint.ui.health.trainingStatusLabel
 import ch.steigis.overprint.ui.health.weeklyIntensity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -196,5 +198,41 @@ class GarminTrainingTest {
             assertEquals(n - 1, labels.last())
             assertTrue(labels.zipWithNext().all { (a, b) -> b - a >= 2 })
         }
+    }
+
+    @Test
+    fun rollingMinMatchesTheWindowMinimumAcrossGaps() {
+        val d = LocalDate.of(2026, 1, 1)
+        val random = java.util.Random(7)
+        // Days with gaps between them, so the window holds a varying number of values.
+        var date = d
+        val values = List(400) {
+            date = date.plusDays(1L + random.nextInt(4))
+            date to (1000 + random.nextInt(500)).toDouble()
+        }
+
+        val fast = rollingMin(values, days = 7)
+
+        values.forEachIndexed { i, (day, _) ->
+            val from = day.minusDays(6)
+            val expected = values.filter { !it.first.isBefore(from) && !it.first.isAfter(day) }.minOf { it.second }
+            assertEquals(day to expected, fast[i])
+        }
+    }
+
+    @Test
+    fun statusIsAskedOncePerDayAndFitnessAgeOnSundaysAndToday() {
+        val today = "2026-12-07" // a Monday
+        val fetched = setOf("2026-12-05", "2026-12-06", today)
+
+        // Already asked: only today is asked again.
+        assertFalse(trainingRequestsFor("2026-12-05", today, fetched).status)
+        assertFalse(trainingRequestsFor("2026-12-06", today, fetched).fitnessAge)
+        assertTrue(trainingRequestsFor(today, today, fetched).status)
+        assertTrue(trainingRequestsFor(today, today, fetched).fitnessAge)
+        // Not asked yet: status every day, fitness age only on a Sunday.
+        assertTrue(trainingRequestsFor("2026-12-04", today, fetched).status)
+        assertFalse(trainingRequestsFor("2026-12-04", today, fetched).fitnessAge)
+        assertTrue(trainingRequestsFor("2026-11-29", today, fetched).fitnessAge)
     }
 }

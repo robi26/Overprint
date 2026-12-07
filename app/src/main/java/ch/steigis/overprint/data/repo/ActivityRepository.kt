@@ -21,18 +21,20 @@ import ch.steigis.overprint.data.remote.garmin.garminReachedKnownHistory
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_LIMIT_HOURS
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_READY_MINUTES
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
+import ch.steigis.overprint.data.remote.garmin.healthDateChunks
 import ch.steigis.overprint.data.remote.garmin.healthHistoryRange
 import ch.steigis.overprint.data.remote.garmin.healthRecentRange
 import ch.steigis.overprint.data.remote.garmin.healthReloadEligible
 import ch.steigis.overprint.data.remote.garmin.healthReloadMessage
 import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.remote.garmin.mergeDailyHealth
+import ch.steigis.overprint.data.remote.garmin.mergeDailyTraining
+import ch.steigis.overprint.data.remote.garmin.trainingRequestsFor
 import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityDevice
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
-import ch.steigis.overprint.data.remote.garmin.mergeDailyTraining
 import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthReloadState
@@ -362,41 +364,20 @@ class ActivityRepository(
             runCatching {
                 progress(GarminSyncProgress(running = true, message = "Updating recent health…"))
                 val (start, end) = healthRecentRange()
-                pullAndStoreHealth(client, start, end, refreshToday = true) { message ->
+                val report: (String) -> Unit = { message ->
                     progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
                 }
-                backfillOnce(
-                    before = start,
-                    done = { it.hrvBackfilled },
-                    markDone = { it.copy(hrvBackfilled = true) },
-                    pull = { from, to ->
-                        client.pullHrvSummaries(from, to) { message ->
-                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
-                        }
-                    },
-                )
-                pullAndStoreTraining(client, start, end) { message ->
-                    progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                pullAndStoreHealth(client, start, end, refreshToday = true, onProgress = report)
+                pullAndStoreTraining(client, start, end, report)
+                backfillOnce(start, { it.hrvBackfilled }, { it.copy(hrvBackfilled = true) }) { from, to ->
+                    fillStoredHealth(client.pullHrvSummaries(from, to, report))
                 }
-                if (!settings.settings.first().trainingBackfilled) {
-                    val oldest = db.health().oldestDate()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
-                    if (oldest != null && oldest.isBefore(start)) {
-                        pullAndStoreTraining(client, oldest, start.minusDays(1)) { message ->
-                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
-                        }
-                    }
-                    settings.update { it.copy(trainingBackfilled = true) }
+                backfillOnce(start, { it.sleepBackfilled }, { it.copy(sleepBackfilled = true) }) { from, to ->
+                    fillStoredHealth(client.pullSleepStats(from, to, report))
                 }
-                backfillOnce(
-                    before = start,
-                    done = { it.sleepBackfilled },
-                    markDone = { it.copy(sleepBackfilled = true) },
-                    pull = { from, to ->
-                        client.pullSleepStats(from, to) { message ->
-                            progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
-                        }
-                    },
-                )
+                backfillOnce(start, { it.trainingBackfilled }, { it.copy(trainingBackfilled = true) }) { from, to ->
+                    pullAndStoreTraining(client, from, to, report)
+                }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
@@ -457,9 +438,11 @@ class ActivityRepository(
     }
 
     /**
-     * Training metrics for [start]..[end]. The per-day ones (status, load, fitness age) are asked
-     * for once per day, today on every sync; fitness age, which moves slowly, only on Sundays and
-     * today. Older values are kept, today's are replaced.
+     * Training metrics for [start]..[end], fetched and stored four weeks at a time, newest first.
+     * Status, load and fitness age cost one request per day (see [trainingRequestsFor]), so a long
+     * history is many requests: storing each chunk as it arrives means a cancel or a rate limit
+     * keeps what came, and the next run skips the days already marked fetched. Older values are
+     * kept, today's are replaced.
      */
     private suspend fun pullAndStoreTraining(
         client: GarminClient,
@@ -468,46 +451,48 @@ class ActivityRepository(
         onProgress: (String) -> Unit,
     ) {
         val today = java.time.LocalDate.now().toString()
-        val fetched = db.training().fetchedDates(start.toString(), end.toString()).toSet()
-        fun pending(date: String) = date == today || date !in fetched
-        val days = client.pullTraining(
-            start,
-            end,
-            statusFor = ::pending,
-            fitnessAgeFor = { date ->
-                pending(date) && (date == today || java.time.LocalDate.parse(date).dayOfWeek == java.time.DayOfWeek.SUNDAY)
-            },
-            onProgress = onProgress,
-        )
-        val now = System.currentTimeMillis()
-        days.forEach { incoming ->
-            val existing = db.training().byDate(incoming.date)?.toModel()
-            val merged = if (existing == null) incoming else mergeDailyTraining(existing, incoming, overwrite = incoming.date == today)
-            db.training().upsert(merged.copy(updatedAtMillis = now).toEntity())
+        healthDateChunks(start, end).asReversed().forEach { (from, to) ->
+            val fetched = db.training().fetchedDates(from.toString(), to.toString()).toSet()
+            val days = client.pullTraining(
+                from,
+                to,
+                statusFor = { trainingRequestsFor(it, today, fetched).status },
+                fitnessAgeFor = { trainingRequestsFor(it, today, fetched).fitnessAge },
+                onProgress = onProgress,
+            )
+            val now = System.currentTimeMillis()
+            days.forEach { incoming ->
+                val existing = db.training().byDate(incoming.date)?.toModel()
+                val merged = if (existing == null) incoming else mergeDailyTraining(existing, incoming, overwrite = incoming.date == today)
+                db.training().upsert(merged.copy(updatedAtMillis = now).toEntity())
+            }
         }
     }
 
     /**
-     * Fills fields a newer app version reads into the days stored before it, once: [pull] fetches
-     * the stored days older than [before] (the recent sync covers the rest) and only empty fields
-     * are filled in. The flag is set only after the pull succeeded, so a failed one retries.
+     * Fills what a newer app version reads into the days stored before it, once: [fill] gets the
+     * stored days older than [before] (the recent sync covers the rest). The flag is set only after
+     * [fill] returned, so a failed or cancelled run is tried again on the next sync.
      */
     private suspend fun backfillOnce(
         before: java.time.LocalDate,
         done: (AppSettings) -> Boolean,
         markDone: (AppSettings) -> AppSettings,
-        pull: suspend (java.time.LocalDate, java.time.LocalDate) -> List<DailyHealth>,
+        fill: suspend (from: java.time.LocalDate, to: java.time.LocalDate) -> Unit,
     ) {
         if (done(settings.settings.first())) return
         val oldest = db.health().oldestDate()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
-        if (oldest != null && oldest.isBefore(before)) {
-            val now = System.currentTimeMillis()
-            pull(oldest, before.minusDays(1)).forEach { incoming ->
-                val existing = db.health().byDate(incoming.date)?.toModel() ?: return@forEach
-                db.health().upsert(mergeDailyHealth(existing, incoming, overwrite = false).copy(updatedAtMillis = now).toEntity())
-            }
-        }
+        if (oldest != null && oldest.isBefore(before)) fill(oldest, before.minusDays(1))
         settings.update(markDone)
+    }
+
+    /** Merges [incoming] into the stored days it belongs to, filling only their empty fields. */
+    private suspend fun fillStoredHealth(incoming: List<DailyHealth>) {
+        val now = System.currentTimeMillis()
+        incoming.forEach { day ->
+            val existing = db.health().byDate(day.date)?.toModel() ?: return@forEach
+            db.health().upsert(mergeDailyHealth(existing, day, overwrite = false).copy(updatedAtMillis = now).toEntity())
+        }
     }
 
     private suspend fun pullAndStoreHealth(
