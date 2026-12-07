@@ -80,6 +80,7 @@ import ch.steigis.overprint.ui.heatmap.MapCamera
 import ch.steigis.overprint.ui.heatmap.MapLayerMenu
 import ch.steigis.overprint.ui.heatmap.MapZoomButtons
 import ch.steigis.overprint.ui.heatmap.OsmTileLayer
+import ch.steigis.overprint.ui.heatmap.detectDoubleTapDragZoom
 import ch.steigis.overprint.ui.heatmap.fitCamera
 import ch.steigis.overprint.ui.heatmap.geoToScreen
 import ch.steigis.overprint.ui.heatmap.pan
@@ -153,6 +154,8 @@ fun ChartCard(
 /**
  * The metric-coloured track on a street map. [onExpand] makes it a single tap target that opens the
  * same map full screen (see ActivityMapScreen); panning and pinching work either way.
+ * [doubleTapDragZoom] adds the "double tap, then hold and drag up or down" zoom known from Google
+ * Maps; it belongs on the full screen map, where a tap does not mean anything else.
  */
 @Composable
 fun GradientTrackMap(
@@ -160,6 +163,7 @@ fun GradientTrackMap(
     metric: MapMetric,
     modifier: Modifier = Modifier.height(240.dp),
     onExpand: (() -> Unit)? = null,
+    doubleTapDragZoom: Boolean = false,
 ) {
     val pts = remember(track) { track.filter { it.latitude != null && it.longitude != null } }
     val values = pts.map { it.mapValue(metric) }
@@ -182,6 +186,8 @@ fun GradientTrackMap(
     }
     var mapSize by remember { mutableStateOf(IntSize.Zero) }
     val cameraState = rememberUpdatedState(camera)
+    // On while the double-tap-and-drag zoom runs: panning then stands back for that gesture.
+    val dragZoomActive = remember { mutableStateOf(false) }
 
     LaunchedEffect(trackKey, pts.size, mapSize.width, mapSize.height) {
         if (pts.size < 2 || mapSize.width < 8 || mapSize.height < 8) return@LaunchedEffect
@@ -206,8 +212,25 @@ fun GradientTrackMap(
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val h = size.height.toFloat().coerceAtLeast(1f)
                     var next = cameraState.value.zoomBy(zoom, centroid.x, centroid.y, w, h)
-                    next = next.pan(panChange.x, panChange.y)
+                    // While the double-tap-and-drag zoom runs, that gesture owns the movement.
+                    if (!dragZoomActive.value) next = next.pan(panChange.x, panChange.y)
                     camera = next
+                }
+            }
+            .pointerInput(pts, doubleTapDragZoom) {
+                if (doubleTapDragZoom) {
+                    detectDoubleTapDragZoom(
+                        onActive = { dragZoomActive.value = it },
+                        onZoom = { factor, focus ->
+                            camera = cameraState.value.zoomBy(
+                                factor,
+                                focus.x,
+                                focus.y,
+                                size.width.toFloat().coerceAtLeast(1f),
+                                size.height.toFloat().coerceAtLeast(1f),
+                            )
+                        },
+                    )
                 }
             }
             .pointerInput(onExpand) {
