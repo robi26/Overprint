@@ -202,7 +202,7 @@ internal fun healthDateChunks(
 
 internal fun mergeDailyHealth(base: DailyHealth, extra: DailyHealth, overwrite: Boolean): DailyHealth {
     require(base.date == extra.date) { "Cannot merge ${base.date} with ${extra.date}" }
-    fun Double?.pick(incoming: Double?): Double? = when {
+    fun <T> T?.pick(incoming: T?): T? = when {
         overwrite && incoming != null -> incoming
         this != null -> this
         else -> incoming
@@ -246,10 +246,11 @@ internal fun mergeDailyHealth(base: DailyHealth, extra: DailyHealth, overwrite: 
         hrvWeeklyAvg = base.hrvWeeklyAvg.pick(extra.hrvWeeklyAvg),
         hrvBaselineLow = base.hrvBaselineLow.pick(extra.hrvBaselineLow),
         hrvBaselineHigh = base.hrvBaselineHigh.pick(extra.hrvBaselineHigh),
-        hrvStatus = when {
-            overwrite && extra.hrvStatus != null -> extra.hrvStatus
-            else -> base.hrvStatus ?: extra.hrvStatus
-        },
+        hrvStatus = base.hrvStatus.pick(extra.hrvStatus),
+        sleepStartLocal = base.sleepStartLocal.pick(extra.sleepStartLocal),
+        sleepEndLocal = base.sleepEndLocal.pick(extra.sleepEndLocal),
+        sleepQuality = base.sleepQuality.pick(extra.sleepQuality),
+        sleepBodyBatteryChange = base.sleepBodyBatteryChange.pick(extra.sleepBodyBatteryChange),
         updatedAtMillis = maxOf(base.updatedAtMillis, extra.updatedAtMillis),
     )
 }
@@ -323,6 +324,11 @@ internal fun parseFloorsStats(body: String): List<DailyHealth> =
         ).takeUnless { it.isEmpty() }
     }
 
+/**
+ * Garmin's nightly sleep stats (`sleep-service/stats/sleep/daily`): one entry per night, keyed by
+ * the date the night ends on. Its stage times are `deepTime`, `lightTime`, `remTime` and
+ * `awakeTime`; the `...SleepSeconds` names are those of the per-night `dailySleepDTO`.
+ */
 internal fun parseSleepStats(body: String): List<DailyHealth> =
     body.jsonElements("individualStats", "dailySleepList").mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
@@ -332,12 +338,21 @@ internal fun parseSleepStats(body: String): List<DailyHealth> =
             ?: values.num("averageSleepScore", "sleepScore", "overallSleepScore")
         DailyHealth(
             date = date,
-            sleepSeconds = values.num("sleepTimeSeconds", "sleepingSeconds", "durationInSeconds"),
+            sleepSeconds = values.num(
+                "totalSleepTimeInSeconds",
+                "sleepTimeSeconds",
+                "sleepingSeconds",
+                "durationInSeconds",
+            ),
             sleepScore = score,
-            sleepDeepSeconds = values.num("deepSleepSeconds"),
-            sleepLightSeconds = values.num("lightSleepSeconds"),
-            sleepRemSeconds = values.num("remSleepSeconds"),
-            sleepAwakeSeconds = values.num("awakeSleepSeconds", "awakeDurationInSeconds"),
+            sleepDeepSeconds = values.num("deepTime", "deepSleepSeconds"),
+            sleepLightSeconds = values.num("lightTime", "lightSleepSeconds"),
+            sleepRemSeconds = values.num("remTime", "remSleepSeconds"),
+            sleepAwakeSeconds = values.num("awakeTime", "awakeSleepSeconds", "awakeDurationInSeconds"),
+            sleepStartLocal = values.num("localSleepStartTimeInMillis", "sleepStartTimestampLocal")?.toLong(),
+            sleepEndLocal = values.num("localSleepEndTimeInMillis", "sleepEndTimestampLocal")?.toLong(),
+            sleepQuality = values.str("sleepScoreQuality")?.uppercase(),
+            sleepBodyBatteryChange = values.num("bodyBatteryChange"),
         ).takeUnless { it.isEmpty() }
     }
 
@@ -582,6 +597,7 @@ private fun DailyHealth.isEmpty(): Boolean = listOf(
     bodyBatteryCharged, bodyBatteryDrained, bodyBatteryHigh, bodyBatteryLow, bodyBatteryLatest,
     floorsUp, floorsDown, floorsGoal, spo2Avg, spo2Min, respirationAvg, respirationMin, respirationMax,
     hrvLastNight, hrvLastNightHigh, hrvWeeklyAvg, hrvBaselineLow, hrvBaselineHigh, hrvStatus,
+    sleepStartLocal, sleepEndLocal, sleepQuality, sleepBodyBatteryChange,
 ).all { it == null }
 
 private fun String.jsonObjectOrNull(): JsonObject? =

@@ -46,5 +46,15 @@ data class DailyHealth(
     val hrvBaselineHigh: Double? = null,
     /** Garmin's HRV status: BALANCED, UNBALANCED, LOW, POOR or NONE (no baseline yet). */
     val hrvStatus: String? = null,
+    /**
+     * Bedtime and wake time of the night ending on [date], as local wall-clock time in epoch
+     * millis read as if UTC (Garmin's "local" timestamps), so the clock time needs no zone.
+     */
+    val sleepStartLocal: Long? = null,
+    val sleepEndLocal: Long? = null,
+    /** Garmin's sleep score rating: EXCELLENT, GOOD, FAIR or POOR. */
+    val sleepQuality: String? = null,
+    /** Body battery gained (or lost) over the night. */
+    val sleepBodyBatteryChange: Double? = null,
     val updatedAtMillis: Long = 0L,
 )
