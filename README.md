@@ -42,7 +42,7 @@ sdk.dir=C:\\Users\\<you>\\AppData\\Local\\Android\\Sdk
 ## What’s included
 
 - **Activities** — list, search, sport filter, Garmin refresh
-- **Detail** — summary, street map with metric-coloured track, graphs, laps, HR and power zones, best rolling splits
+- **Detail** — summary, street map with metric-coloured track (tap opens it full screen; there, a double tap zooms in, and double-tap-and-drag down or up zooms in or out), graphs, laps, HR and power zones, best rolling splits
 - **Calendar** — month grid with sport-coloured dots
 - **Stats** — week / month / YTD / all-time, distance trends, histograms, HR vs pace scatter, year filter
 - **Health** — Garmin daily totals and all-day curves; older days whose detail charts Garmin has offloaded can be reloaded per day and are then stored locally

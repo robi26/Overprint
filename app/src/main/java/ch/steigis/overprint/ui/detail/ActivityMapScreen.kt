@@ -34,6 +34,8 @@ import ch.steigis.overprint.ui.components.GradientTrackMap
 /**
  * One activity's map, full screen: opened by tapping the map on the overview. It carries the same
  * metric chooser the card has, so the colouring can be changed here too; back closes it again.
+ * Pinching works as on the card, and the full screen map additionally takes the Google Maps style
+ * "double tap, then hold and drag up or down" zoom (see [GradientTrackMap]).
  */
 @Composable
 fun ActivityMapScreen(
@@ -52,6 +54,7 @@ fun ActivityMapScreen(
                 track = track,
                 metric = metric,
                 modifier = Modifier.fillMaxSize(),
+                doubleTapDragZoom = true,
             )
         } else {
             Text(
