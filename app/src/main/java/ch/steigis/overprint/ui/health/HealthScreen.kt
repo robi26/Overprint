@@ -523,9 +523,11 @@ private fun HrvTrendCard(
             yFormatter = { String.format(Locale.US, "%.0f", it) },
         )
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Overnight avg (ms)", style = MaterialTheme.typography.labelSmall, color = HrvColor)
+            // Above a month the points are weekly or monthly means of Garmin's nightly values.
+            val mean = if (unit == "day") "" else ", ${unit}ly mean"
+            Text("Overnight avg (ms)$mean", style = MaterialTheme.typography.labelSmall, color = HrvColor)
             if (weekly.isNotEmpty()) {
-                Text("Dashed: 7-day avg", style = MaterialTheme.typography.labelSmall, color = Color(0xFF24357A))
+                Text("Dashed: 7-day avg$mean", style = MaterialTheme.typography.labelSmall, color = Color(0xFF24357A))
             }
             if (baseline != null) {
                 Text(

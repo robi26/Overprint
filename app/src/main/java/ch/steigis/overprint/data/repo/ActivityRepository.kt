@@ -87,7 +87,11 @@ class ActivityRepository(
         val stored = db.healthSamples().metricsForDate(date)
             .mapNotNull { runCatching { HealthSeries.valueOf(it) }.getOrNull() }
             .toSet()
-        val wanted = healthSeriesToDownload(stored, refreshAll = force)
+        val wanted = healthSeriesToDownload(
+            stored,
+            refreshAll = force,
+            hasHrvSummary = db.health().byDate(date)?.hrvLastNight != null,
+        )
         if (wanted.isEmpty()) return 0
         val day = java.time.LocalDate.parse(date)
         val client = GarminClient()
@@ -256,7 +260,10 @@ class ActivityRepository(
         settings.update { it.copy(demoLoaded = false) }
     }
 
-    /** The client of the sync, history load or activity download that holds the sync slot. */
+    /**
+     * The client of the sync, history load or activity download that holds the sync slot, while
+     * it runs: each of those clears it when it ends, so a cancelled client never outlives its run.
+     */
     @Volatile private var activeSyncClient: GarminClient? = null
 
     private fun syncClient(): GarminClient = GarminClient().also { activeSyncClient = it }
@@ -267,139 +274,148 @@ class ActivityRepository(
      */
     fun cancelGarminSync() {
         activeSyncClient?.cancel()
+        activeSyncClient = null
     }
 
     suspend fun syncGarmin(progress: (GarminSyncProgress) -> Unit = {}) {
-        val prefs = settings.settings.first()
-        if (!prefs.hasGarminCredentials) {
-            error("Enter your Garmin Connect email and password in Settings")
-        }
-        val client = syncClient()
-        authenticate(client, prefs, progress)
-        val skipFetch = (
-            db.activities().deletedIds() + db.activities().idsWithTrack()
-            ).toHashSet()
-        val warnings = mutableListOf<String>()
-        var imported = 0
-        var listed = 0
-        var start = 0
-        val pageSize = 20
-        progress(GarminSyncProgress(running = true, message = "Looking for new Garmin activities…"))
-        while (true) {
-            progress(
-                GarminSyncProgress(
-                    running = true,
-                    message = "Looking for new Garmin activities…",
-                    current = imported,
-                    warnings = warnings.toList(),
-                ),
-            )
-            val page = client.listActivities(start, pageSize)
-            if (page.isEmpty()) break
-            listed += page.size
-            page.filter { it.id in skipFetch }.forEach { summary ->
-                mergeListExtras(summary)
+        try {
+            val prefs = settings.settings.first()
+            if (!prefs.hasGarminCredentials) {
+                error("Enter your Garmin Connect email and password in Settings")
             }
-            if (garminReachedKnownHistory(page.map { it.id }, skipFetch)) break
-            val toFetch = page.filter { it.id !in skipFetch }
-            val batchTotal = imported + toFetch.size
-            toFetch.forEach { summary ->
+            val client = syncClient()
+            authenticate(client, prefs, progress)
+            val skipFetch = (
+                db.activities().deletedIds() + db.activities().idsWithTrack()
+                ).toHashSet()
+            val warnings = mutableListOf<String>()
+            var imported = 0
+            var listed = 0
+            var start = 0
+            val pageSize = 20
+            progress(GarminSyncProgress(running = true, message = "Looking for new Garmin activities…"))
+            while (true) {
                 progress(
                     GarminSyncProgress(
                         running = true,
-                        message = "Downloading ${summary.name}",
+                        message = "Looking for new Garmin activities…",
                         current = imported,
-                        total = batchTotal,
                         warnings = warnings.toList(),
                     ),
                 )
-                val detail = runCatching { client.downloadFit(summary.externalId) }
-                    .getOrElse { err ->
-                        if (err is CancellationException) throw err
-                        warnings += "${summary.name}: ${err.message ?: err.javaClass.simpleName}"
-                        ActivityDetail(summary.copy(hasTrack = false), emptyList(), emptyList())
-                    }
-                save(
-                    detail.copy(
-                        activity = detail.activity.withListExtras(summary).copy(
-                            name = summary.name,
-                            location = summary.location ?: detail.activity.location,
+                val page = client.listActivities(start, pageSize)
+                if (page.isEmpty()) break
+                listed += page.size
+                page.filter { it.id in skipFetch }.forEach { summary ->
+                    mergeListExtras(summary)
+                }
+                if (garminReachedKnownHistory(page.map { it.id }, skipFetch)) break
+                val toFetch = page.filter { it.id !in skipFetch }
+                val batchTotal = imported + toFetch.size
+                toFetch.forEach { summary ->
+                    progress(
+                        GarminSyncProgress(
+                            running = true,
+                            message = "Downloading ${summary.name}",
+                            current = imported,
+                            total = batchTotal,
+                            warnings = warnings.toList(),
                         ),
-                    ),
-                )
-                skipFetch += summary.id
-                imported++
+                    )
+                    val detail = runCatching { client.downloadFit(summary.externalId) }
+                        .getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            warnings += "${summary.name}: ${err.message ?: err.javaClass.simpleName}"
+                            ActivityDetail(summary.copy(hasTrack = false), emptyList(), emptyList())
+                        }
+                    save(
+                        detail.copy(
+                            activity = detail.activity.withListExtras(summary).copy(
+                                name = summary.name,
+                                location = summary.location ?: detail.activity.location,
+                            ),
+                        ),
+                    )
+                    skipFetch += summary.id
+                    imported++
+                }
+                if (page.size < pageSize) break
+                start += pageSize
+                if (start > 2000) break
             }
-            if (page.size < pageSize) break
-            start += pageSize
-            if (start > 2000) break
-        }
-        if (listed == 0) {
-            error("Garmin returned 0 activities (${client.lastListDiagnostic}).")
-        }
-        val summaryText = when {
-            imported == 0 -> "No new Garmin activities"
-            else -> buildString {
-                append("Imported $imported new Garmin ${if (imported == 1) "activity" else "activities"}")
-                if (warnings.isNotEmpty()) append(" (${warnings.size} without FIT track)")
+            if (listed == 0) {
+                error("Garmin returned 0 activities (${client.lastListDiagnostic}).")
             }
-        }
-        runCatching {
-            progress(GarminSyncProgress(running = true, message = "Updating recent health…"))
-            val (start, end) = healthRecentRange()
-            pullAndStoreHealth(client, start, end, refreshToday = true) { message ->
-                progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+            val summaryText = when {
+                imported == 0 -> "No new Garmin activities"
+                else -> buildString {
+                    append("Imported $imported new Garmin ${if (imported == 1) "activity" else "activities"}")
+                    if (warnings.isNotEmpty()) append(" (${warnings.size} without FIT track)")
+                }
             }
-            backfillHrv(client, before = start) { message ->
-                progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+            runCatching {
+                progress(GarminSyncProgress(running = true, message = "Updating recent health…"))
+                val (start, end) = healthRecentRange()
+                pullAndStoreHealth(client, start, end, refreshToday = true) { message ->
+                    progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                }
+                backfillHrv(client, before = start) { message ->
+                    progress(GarminSyncProgress(running = true, message = message, warnings = warnings.toList()))
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
             }
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
-            warnings += "Health: ${err.message ?: err.javaClass.simpleName}"
+            progress(
+                GarminSyncProgress(
+                    running = false,
+                    message = if (warnings.any { it.startsWith("Health:") }) "$summaryText (${warnings.last()})" else summaryText,
+                    current = imported,
+                    total = imported,
+                    warnings = warnings,
+                ),
+            )
+        } finally {
+            activeSyncClient = null
         }
-        progress(
-            GarminSyncProgress(
-                running = false,
-                message = if (warnings.any { it.startsWith("Health:") }) "$summaryText (${warnings.last()})" else summaryText,
-                current = imported,
-                total = imported,
-                warnings = warnings,
-            ),
-        )
     }
 
     /** Older months/years. Call from Health, not from the automatic activity sync. */
     suspend fun syncHealthHistory(progress: (GarminSyncProgress) -> Unit = {}) {
-        val prefs = settings.settings.first()
-        if (!prefs.hasGarminCredentials) {
-            error("Enter your Garmin Connect email and password in Settings")
+        try {
+            val prefs = settings.settings.first()
+            if (!prefs.hasGarminCredentials) {
+                error("Enter your Garmin Connect email and password in Settings")
+            }
+            val client = syncClient()
+            authenticate(client, prefs, progress)
+            val (start, end) = healthHistoryRange(db.health().oldestDate(), prefs.healthHistoryOldest)
+            if (end.isBefore(start)) {
+                progress(GarminSyncProgress(running = false, message = "No older health window to load"))
+                return
+            }
+            progress(GarminSyncProgress(running = true, message = "Loading health $start – $end"))
+            val stored = pullAndStoreHealth(client, start, end, refreshToday = false) { message ->
+                progress(GarminSyncProgress(running = true, message = message))
+            }
+            // Move the walk back even when Garmin had nothing for the window, otherwise the next
+            // press would ask for the same empty range again and never reach further history.
+            settings.update { it.copy(healthHistoryOldest = start.toString()) }
+            progress(
+                GarminSyncProgress(
+                    running = false,
+                    message = if (stored == 0) {
+                        "No Garmin health for $start – $end. Load again to go further back."
+                    } else {
+                        "Stored $stored health ${if (stored == 1) "day" else "days"} ($start – $end)"
+                    },
+                    current = stored,
+                    total = stored,
+                ),
+            )
+        } finally {
+            activeSyncClient = null
         }
-        val client = syncClient()
-        authenticate(client, prefs, progress)
-        val (start, end) = healthHistoryRange(db.health().oldestDate(), prefs.healthHistoryOldest)
-        if (end.isBefore(start)) {
-            progress(GarminSyncProgress(running = false, message = "No older health window to load"))
-            return
-        }
-        progress(GarminSyncProgress(running = true, message = "Loading health $start – $end"))
-        val stored = pullAndStoreHealth(client, start, end, refreshToday = false) { message ->
-            progress(GarminSyncProgress(running = true, message = message))
-        }
-        // Move the walk back even when Garmin had nothing for the window, otherwise the next
-        // press would ask for the same empty range again and never reach further history.
-        settings.update { it.copy(healthHistoryOldest = start.toString()) }
-        progress(
-            GarminSyncProgress(
-                running = false,
-                message = if (stored == 0) {
-                    "No Garmin health for $start – $end. Load again to go further back."
-                } else {
-                    "Stored $stored health ${if (stored == 1) "day" else "days"} ($start – $end)"
-                },
-                current = stored,
-                total = stored,
-            ),
-        )
     }
 
     /**
@@ -460,6 +476,7 @@ class ActivityRepository(
             .mapValues { (_, names) ->
                 names.mapNotNull { runCatching { HealthSeries.valueOf(it) }.getOrNull() }.toSet()
             }
+        val hrvDates = db.health().datesWithHrv(start.toString(), end.toString()).toSet()
         runCatching {
             val series = client.pullHealthSeries(
                 start,
@@ -468,6 +485,7 @@ class ActivityRepository(
                     healthSeriesToDownload(
                         stored = storedMetrics[date].orEmpty(),
                         refreshAll = refreshToday && date == todayIso,
+                        hasHrvSummary = date in hrvDates,
                     )
                 },
                 onProgress = onProgress,
@@ -498,31 +516,39 @@ class ActivityRepository(
      * notes stay as they are.
      */
     suspend fun resyncGarminActivity(id: String, progress: (GarminSyncProgress) -> Unit = {}): ActivityDetail {
-        val (existing, client) = garminClientFor(id, progress)
-        progress(GarminSyncProgress(running = true, message = "Downloading ${existing.name}"))
-        val fresh = client.downloadFit(existing.externalId)
-        save(
-            ActivityDetail(
-                activity = fresh.activity.withListExtras(existing).copy(
-                    id = existing.id,
-                    name = existing.name,
-                    location = existing.location ?: fresh.activity.location,
-                    notes = existing.notes,
+        try {
+            val (existing, client) = garminClientFor(id, progress)
+            progress(GarminSyncProgress(running = true, message = "Downloading ${existing.name}"))
+            val fresh = client.downloadFit(existing.externalId)
+            save(
+                ActivityDetail(
+                    activity = fresh.activity.withListExtras(existing).copy(
+                        id = existing.id,
+                        name = existing.name,
+                        location = existing.location ?: fresh.activity.location,
+                        notes = existing.notes,
+                    ),
+                    track = fresh.track.map { it.copy(activityId = existing.id) },
+                    laps = fresh.laps.map { it.copy(activityId = existing.id) },
+                    splits = fresh.splits.map { it.copy(activityId = existing.id) },
+                    devices = fresh.devices.map { it.copy(activityId = existing.id) },
                 ),
-                track = fresh.track.map { it.copy(activityId = existing.id) },
-                laps = fresh.laps.map { it.copy(activityId = existing.id) },
-                splits = fresh.splits.map { it.copy(activityId = existing.id) },
-                devices = fresh.devices.map { it.copy(activityId = existing.id) },
-            ),
-        )
-        return get(id) ?: error("Activity not found")
+            )
+            return get(id) ?: error("Activity not found")
+        } finally {
+            activeSyncClient = null
+        }
     }
 
     /** The original FIT file of a Garmin activity, straight from Garmin Connect. */
     suspend fun garminFitFile(id: String, progress: (GarminSyncProgress) -> Unit = {}): ByteArray {
-        val (existing, client) = garminClientFor(id, progress)
-        progress(GarminSyncProgress(running = true, message = "Downloading FIT file"))
-        return client.downloadFitBytes(existing.externalId)
+        try {
+            val (existing, client) = garminClientFor(id, progress)
+            progress(GarminSyncProgress(running = true, message = "Downloading FIT file"))
+            return client.downloadFitBytes(existing.externalId)
+        } finally {
+            activeSyncClient = null
+        }
     }
 
     private suspend fun garminClientFor(

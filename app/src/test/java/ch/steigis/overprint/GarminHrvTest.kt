@@ -1,12 +1,17 @@
 package ch.steigis.overprint
 
+import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.remote.garmin.mergeDailyHealth
 import ch.steigis.overprint.data.remote.garmin.parseGmtMillis
 import ch.steigis.overprint.data.remote.garmin.parseHrvSeries
 import ch.steigis.overprint.data.remote.garmin.parseHrvSummaries
 import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.HealthSeries
+import ch.steigis.overprint.ui.health.formatHrv
+import ch.steigis.overprint.ui.health.hrvBaselineText
+import ch.steigis.overprint.ui.health.hrvStatusLabel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -53,11 +58,36 @@ class GarminHrvTest {
              ]}
         """.trimIndent()
 
-        val samples = parseHrvSeries(body, "2026-11-29")
+        val samples = parseHrvSeries(body, "2026-11-30")
 
         assertEquals(listOf(41.0, 48.0), samples.map { it.value })
         assertTrue(samples.all { it.metric == HealthSeries.HRV && it.date == "2026-11-30" })
         assertEquals(parseGmtMillis("2026-11-30T02:00:00.0"), samples.first().timestampMillis)
+    }
+
+    @Test
+    fun theReadingsAreFiledUnderTheRequestedDay() {
+        val body = """{"hrvSummary":{"calendarDate":"2026-11-29"},"hrvReadings":[{"hrvValue":48,"readingTimeGMT":"2026-11-30T02:05:00.0"}]}"""
+        assertEquals(listOf("2026-11-30"), parseHrvSeries(body, "2026-11-30").map { it.date })
+    }
+
+    @Test
+    fun hrvReadingsAreOnlyAskedForWhenTheDayHasAnHrvSummary() {
+        assertTrue(HealthSeries.HRV in healthSeriesToDownload(emptySet(), refreshAll = false, hasHrvSummary = true))
+        assertFalse(HealthSeries.HRV in healthSeriesToDownload(emptySet(), refreshAll = false, hasHrvSummary = false))
+        assertFalse(HealthSeries.HRV in healthSeriesToDownload(emptySet(), refreshAll = true, hasHrvSummary = false))
+        assertTrue(HealthSeries.HEART_RATE in healthSeriesToDownload(emptySet(), refreshAll = false, hasHrvSummary = false))
+    }
+
+    @Test
+    fun theHrvTextsReadAsGarminShowsThem() {
+        assertEquals("45 ms", formatHrv(45.4))
+        assertEquals("Balanced", hrvStatusLabel("BALANCED"))
+        assertEquals("No baseline yet", hrvStatusLabel("NONE"))
+        assertEquals("Some new state", hrvStatusLabel("SOME_NEW_STATE"))
+        assertNull(hrvStatusLabel(null))
+        assertEquals("39–52 ms", hrvBaselineText(DailyHealth("2026-11-30", hrvBaselineLow = 39.0, hrvBaselineHigh = 52.0)))
+        assertNull(hrvBaselineText(DailyHealth("2026-11-30", hrvBaselineLow = 39.0)))
     }
 
     @Test

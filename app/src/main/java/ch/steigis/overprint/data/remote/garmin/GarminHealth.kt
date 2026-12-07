@@ -24,12 +24,20 @@ private val json = Json { ignoreUnknownKeys = true }
 internal const val HEALTH_RECENT_DAYS = 14
 internal const val HEALTH_HISTORY_DAYS = 90
 
+/**
+ * The curves still to fetch for a day. The overnight HRV readings are only asked for when the
+ * day's summary has an HRV value: without one ([hasHrvSummary] false: no HRV watch, or not worn
+ * that night) there are none, and asking again on every sync and every day opened would only
+ * cost a request each time.
+ */
 internal fun healthSeriesToDownload(
     stored: Set<HealthSeries>,
     refreshAll: Boolean,
+    hasHrvSummary: Boolean = true,
 ): Set<HealthSeries> {
-    if (refreshAll) return HealthSeries.entries.toSet()
-    return HealthSeries.entries.filterNot { it in stored }.toSet()
+    val expected = HealthSeries.entries.filter { it != HealthSeries.HRV || hasHrvSummary }
+    if (refreshAll) return expected.toSet()
+    return expected.filterNot { it in stored }.toSet()
 }
 
 /**
@@ -396,17 +404,20 @@ internal fun parseHrvSummaries(body: String): List<DailyHealth> {
     }
 }
 
-/** The overnight 5-minute HRV readings of `hrv-service/hrv/{date}`. */
+/**
+ * The overnight 5-minute HRV readings of `hrv-service/hrv/{date}`, filed under the requested
+ * [date] like the other per-day curves: the callers store and look up samples by that date, so a
+ * different `calendarDate` in the answer would put the night on a day nobody opens.
+ */
 internal fun parseHrvSeries(body: String, date: String): List<HealthSample> {
     val root = body.jsonObjectOrNull() ?: return emptyList()
-    val day = root.obj("hrvSummary")?.date() ?: date
     val readings = root["hrvReadings"] as? JsonArray ?: return emptyList()
     return readings.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
         val ts = o.gmtMillis("readingTimeGMT") ?: return@mapNotNull null
         val value = o.num("hrvValue") ?: return@mapNotNull null
         ts to value
-    }.sortedBy { it.first }.toSamples(day, HealthSeries.HRV, dropNegative = true)
+    }.sortedBy { it.first }.toSamples(date, HealthSeries.HRV, dropNegative = true)
 }
 
 internal fun parseDisplayName(body: String): String? {
