@@ -33,6 +33,7 @@ import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
+import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
@@ -59,6 +60,7 @@ data class UiState(
     val gpsTracksLoading: Boolean = false,
     val deletedActivities: List<Activity> = emptyList(),
     val dailyHealth: List<DailyHealth> = emptyList(),
+    val dailyTraining: List<DailyTraining> = emptyList(),
     val healthSamples: List<HealthSample> = emptyList(),
     val healthSamplesDate: String? = null,
     val healthSeriesLoading: Boolean = false,
@@ -110,6 +112,11 @@ class AppViewModel(
         viewModelScope.launch {
             settingsStore.settings.collect { s ->
                 _state.update { it.copy(settings = s, fmt = Formatters(s.metric)) }
+            }
+        }
+        viewModelScope.launch {
+            repo.dailyTraining.collect { days ->
+                _state.update { it.copy(dailyTraining = days) }
             }
         }
         viewModelScope.launch {

@@ -270,9 +270,9 @@ interface ActivityDeviceDao {
     entities = [
         ActivityEntity::class, TrackPointEntity::class, LapEntity::class,
         DailyHealthEntity::class, HealthSampleEntity::class, HealthReloadEntity::class,
-        SplitEntity::class, ActivityDeviceEntity::class,
+        SplitEntity::class, ActivityDeviceEntity::class, DailyTrainingEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -282,6 +282,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun splits(): SplitDao
     abstract fun devices(): ActivityDeviceDao
     abstract fun health(): DailyHealthDao
+    abstract fun training(): DailyTrainingDao
     abstract fun healthSamples(): HealthSampleDao
     abstract fun healthReloads(): HealthReloadDao
 
@@ -467,5 +468,24 @@ val MIGRATION_11_12 = object : Migration(11, 12) {
         db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepEndLocal INTEGER")
         db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepQuality TEXT")
         db.execSQL("ALTER TABLE daily_health ADD COLUMN sleepBodyBatteryChange REAL")
+    }
+}
+
+val MIGRATION_12_13 = object : Migration(12, 13) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `daily_training` (`date` TEXT NOT NULL, " +
+                "`vo2Max` REAL, `vo2MaxCycling` REAL, `fitnessAge` REAL, " +
+                "`chronologicalAge` REAL, `achievableFitnessAge` REAL, `trainingStatus` TEXT, " +
+                "`trainingStatusSince` TEXT, `acuteLoad` REAL, `chronicLoad` REAL, " +
+                "`optimalLoadMin` REAL, `optimalLoadMax` REAL, `loadRatio` REAL, " +
+                "`loadRatioStatus` TEXT, `loadAerobicLow` REAL, `loadAerobicHigh` REAL, " +
+                "`loadAnaerobic` REAL, `loadAerobicLowTargetMin` REAL, `loadAerobicLowTargetMax` REAL, " +
+                "`loadAerobicHighTargetMin` REAL, `loadAerobicHighTargetMax` REAL, `loadAnaerobicTargetMin` REAL, " +
+                "`loadAnaerobicTargetMax` REAL, `loadFocusFeedback` TEXT, `race5k` REAL, " +
+                "`race10k` REAL, `raceHalf` REAL, `raceMarathon` REAL, " +
+                "`dayFetched` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`date`))",
+        )
+        db.execSQL("ALTER TABLE daily_health ADD COLUMN intensityMinutesGoal REAL")
     }
 }

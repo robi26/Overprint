@@ -56,5 +56,7 @@ data class DailyHealth(
     val sleepQuality: String? = null,
     /** Body battery gained (or lost) over the night. */
     val sleepBodyBatteryChange: Double? = null,
+    /** Garmin's weekly intensity-minutes goal as of this day. */
+    val intensityMinutesGoal: Double? = null,
     val updatedAtMillis: Long = 0L,
 )

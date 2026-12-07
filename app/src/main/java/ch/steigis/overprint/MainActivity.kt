@@ -385,6 +385,7 @@ private fun OverprintNav(
             composable("health") {
                 HealthScreen(
                     days = state.dailyHealth,
+                    training = state.dailyTraining,
                     samples = state.healthSamples,
                     samplesDate = state.healthSamplesDate,
                     seriesLoading = state.healthSeriesLoading,
