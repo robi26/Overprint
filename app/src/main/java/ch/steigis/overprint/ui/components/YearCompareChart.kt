@@ -155,21 +155,13 @@ fun YearCompareChart(
             PositionedXLabels(
                 (0..4).map { i -> (i / 4f) to dayOfYearLabel((first + (last - first) * i / 4f).roundToInt().coerceIn(1, xMax.toInt())) },
             )
-        } else BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(16.dp)) {
-            monthTicks.forEach { (day, label) ->
-                val x = maxWidth * (day / xMax).coerceIn(0f, 1f)
-                Text(
-                    label,
-                    modifier = Modifier.padding(start = (x - 12.dp).coerceAtLeast(0.dp)),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = labelColor,
-                )
-            }
+        } else {
+            PositionedXLabels(monthTicks.map { (day, label) -> (day / xMax).coerceIn(0f, 1f) to label })
         }
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(start = 40.dp, top = 8.dp)
+                .padding(start = 46.dp, top = 8.dp)
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically,

@@ -43,6 +43,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -116,6 +118,7 @@ internal class ChartViewport(private val minSpan: Float = 0.05f) {
 
     val span: Float get() = end - start
     val zoomed: Boolean get() = span < 0.999f
+    val canZoomIn: Boolean get() = span > minSpan + 0.001f
 
     fun reset() {
         start = 0f
@@ -137,6 +140,13 @@ internal class ChartViewport(private val minSpan: Float = 0.05f) {
     fun xOf(fraction: Double, widthPx: Float): Float = ((fraction - start) / span * widthPx).toFloat()
 
     fun shows(fraction: Double): Boolean = fraction >= start - 1e-6 && fraction <= end + 1e-6
+
+    companion object {
+        fun saver(minSpan: Float): Saver<ChartViewport, List<Float>> = Saver(
+            save = { listOf(it.start, it.end) },
+            restore = { (s, e) -> ChartViewport(minSpan).apply { start = s; end = e } },
+        )
+    }
 }
 
 /** The narrowest window for a chart of [points] evenly spaced points: about three of them. */
@@ -144,7 +154,8 @@ internal fun minSpanFor(points: Int): Float = if (points <= 3) 1f else (3f / poi
 
 @Composable
 internal fun rememberChartViewport(key: Any?, minSpan: Float = 0.05f): ChartViewport =
-    remember(key, minSpan) { ChartViewport(minSpan) }
+    // Saved, so turning the phone keeps the zoom.
+    rememberSaveable(key, minSpan, saver = ChartViewport.saver(minSpan)) { ChartViewport(minSpan) }
 
 /**
  * Pinch and pan maths for [ChartViewport]: zooms around [focusPx] and moves by [panPx], keeping the
@@ -392,7 +403,7 @@ private fun GestureHint(viewport: ChartViewport) {
         IconButton(onClick = { viewport.transform(focus, 1f, 0f, 1f / 1.5f) }, enabled = viewport.zoomed) {
             Icon(Icons.Filled.ZoomOut, contentDescription = "Zoom out")
         }
-        IconButton(onClick = { viewport.transform(focus, 1f, 0f, 1.5f) }) {
+        IconButton(onClick = { viewport.transform(focus, 1f, 0f, 1.5f) }, enabled = viewport.canZoomIn) {
             Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom in")
         }
     }

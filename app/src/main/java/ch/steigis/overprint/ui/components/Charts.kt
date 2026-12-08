@@ -135,42 +135,48 @@ fun ChartCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                title.uppercase(Locale.getDefault()),
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.onSurfaceVariant,
-                letterSpacing = 1.1.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (host.charts > 0) {
-                Icon(
-                    Icons.Outlined.OpenInFull,
-                    contentDescription = "Show $title full screen",
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { expanded = true }
-                        .padding(4.dp)
-                        .size(18.dp),
-                    tint = colors.onSurfaceVariant,
+        // The header opens the chart too, not just the plot and the icon.
+        Column(
+            if (host.charts > 0) Modifier.clickable { expanded = true } else Modifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title.uppercase(Locale.getDefault()),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant,
+                    letterSpacing = 1.1.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (host.charts > 0) {
+                    Icon(
+                        Icons.Outlined.OpenInFull,
+                        contentDescription = "Show $title full screen",
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { expanded = true }
+                            .padding(4.dp)
+                            .size(18.dp),
+                        tint = colors.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!headline.isNullOrBlank()) {
+                Text(
+                    headline,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.onSurface,
                 )
             }
-        }
-        if (!headline.isNullOrBlank()) {
-            Text(
-                headline,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = colors.onSurface,
-            )
-        }
-        if (!subtitle.isNullOrBlank()) {
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
         }
         CompositionLocalProvider(LocalChartHost provides host) { content() }
     }
@@ -875,7 +881,7 @@ fun LineChart(
                 band?.let { (low, high) ->
                     val lo = low.firstOrNull { it.millis == t } ?: return@let null
                     val hi = high.firstOrNull { it.millis == t } ?: return@let null
-                    ReadoutEntry(stroke.copy(alpha = 0.35f), "${valueFormatter(lo.value)}–${valueFormatter(hi.value)}")
+                    ReadoutEntry(stroke.copy(alpha = 0.35f), formatRange(valueFormatter(lo.value), valueFormatter(hi.value)))
                 },
             ),
         )
@@ -1201,12 +1207,13 @@ fun TimedSeriesChart(
                 }
             }
         }
-        PositionedXLabels(timeAxisLabels(viewStart, viewEnd), start = if (yLabels != null) 54.dp else 40.dp)
+        PositionedXLabels(timeAxisLabels(viewStart, viewEnd), start = if (yLabels != null) 60.dp else 46.dp)
     }
 }
 
 @Composable
-internal fun PositionedXLabels(ticks: List<Pair<Float, String>>, start: Dp = 40.dp) {
+/** The x axis labels at [ticks] (fractions of the plot width); [start] is the y axis width, so they line up with the plot. */
+internal fun PositionedXLabels(ticks: List<Pair<Float, String>>, start: Dp = 46.dp) {
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val shown = ticks.filter { it.first in -0.001f..1.001f }
     // Each label is centred on its position, and kept inside the plot so none is cut off.
@@ -1254,6 +1261,16 @@ internal fun visibleIndexLabels(labels: List<String>, viewport: ChartViewport, c
     }
 }
 
+/**
+ * "58–72 bpm" rather than "58 bpm–72 bpm": a unit both ends share is written once. Only a trailing
+ * word without digits counts as a unit, so "7h 02m"–"8h 02m" stays whole.
+ */
+internal fun formatRange(low: String, high: String): String {
+    val unit = high.substringAfterLast(' ', "")
+    val shared = unit.isNotEmpty() && unit.none { it.isDigit() } && low.endsWith(" $unit")
+    return if (shared) "${low.removeSuffix(" $unit")}–$high" else "$low–$high"
+}
+
 /** "8 Nov 2026", for points without a label of their own. */
 internal fun dateLabel(millis: Long): String =
     DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault()).withZone(ZoneId.systemDefault())
@@ -1294,36 +1311,20 @@ internal fun xLabelIndices(size: Int): List<Int> {
 @Composable
 private fun ChartXLabels(
     labels: List<String>,
-    modifier: Modifier = Modifier,
     centered: Boolean = false,
 ) {
-    val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val indices = remember(labels.size) { xLabelIndices(labels.size) }
-    BoxWithConstraints(modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(18.dp)) {
-        if (labels.isEmpty()) return@BoxWithConstraints
-        val n = labels.size
-        val last = n - 1
-        indices.forEach { i ->
+    val n = labels.size
+    PositionedXLabels(
+        indices.map { i ->
             val frac = when {
                 n <= 1 -> 0.5f
                 centered -> (i + 0.5f) / n
-                else -> i.toFloat() / last
+                else -> i.toFloat() / (n - 1)
             }
-            Text(
-                labels[i],
-                modifier = when {
-                    !centered && i == 0 -> Modifier.align(Alignment.TopStart)
-                    !centered && i == last -> Modifier.align(Alignment.TopEnd)
-                    else -> Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = (maxWidth * frac - 14.dp).coerceAtLeast(0.dp))
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = labelColor,
-                maxLines = 1,
-            )
-        }
-    }
+            frac to labels[i]
+        },
+    )
 }
 
 @Composable
