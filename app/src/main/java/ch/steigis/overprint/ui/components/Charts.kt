@@ -2,6 +2,7 @@ package ch.steigis.overprint.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -27,11 +28,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -75,7 +78,6 @@ import ch.steigis.overprint.domain.stats.HistogramBin
 import ch.steigis.overprint.domain.stats.ScatterPoint
 import ch.steigis.overprint.domain.stats.TrendPoint
 import ch.steigis.overprint.domain.stats.chartSeries
-import ch.steigis.overprint.domain.stats.windowedSeries
 import ch.steigis.overprint.ui.heatmap.BaseMapStyle
 import ch.steigis.overprint.ui.heatmap.MapCamera
 import ch.steigis.overprint.ui.heatmap.MapLayerMenu
@@ -109,6 +111,11 @@ fun metricColor(t: Float): Color {
 
 fun TrackPoint.valueOf(metric: ChartMetric): Double? = chartValue(metric)
 
+/**
+ * A titled card. When [content] holds a chart, the card shows an expand button and a tap on the
+ * chart opens the whole card full screen (see [ChartFullScreen]), where the chart can be zoomed,
+ * scrolled and read exactly.
+ */
 @Composable
 fun ChartCard(
     title: String,
@@ -118,6 +125,8 @@ fun ChartCard(
     content: @Composable ColumnScope.() -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val host = remember { ChartHost { expanded = true } }
     Column(
         modifier
             .fillMaxWidth()
@@ -126,29 +135,53 @@ fun ChartCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            title.uppercase(Locale.getDefault()),
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant,
-            letterSpacing = 1.1.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        if (!headline.isNullOrBlank()) {
-            Text(
-                headline,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = colors.onSurface,
-            )
+        // The header opens the chart too, not just the plot and the icon.
+        Column(
+            if (host.charts > 0) Modifier.clickable { expanded = true } else Modifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title.uppercase(Locale.getDefault()),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant,
+                    letterSpacing = 1.1.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (host.charts > 0) {
+                    Icon(
+                        Icons.Outlined.OpenInFull,
+                        contentDescription = "Show $title full screen",
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { expanded = true }
+                            .padding(4.dp)
+                            .size(18.dp),
+                        tint = colors.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!headline.isNullOrBlank()) {
+                Text(
+                    headline,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.onSurface,
+                )
+            }
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
         }
-        if (!subtitle.isNullOrBlank()) {
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
-        }
-        content()
+        CompositionLocalProvider(LocalChartHost provides host) { content() }
+    }
+    if (expanded) {
+        ChartFullScreen(title, headline, subtitle, onDismiss = { expanded = false }, content = content)
     }
 }
 
@@ -335,7 +368,7 @@ fun TrackChart(
 ) {
     val ordered = remember(track, metrics, metricUnits) {
         metrics.mapNotNull { m ->
-            val series = chartSeries(track) { it.chartValue(m, metricUnits) }
+            val series = chartSeries(track) { it.chartValue(m, metricUnits) }.sortedBy { it.first }
             if (series.size < 2) null else m to series
         }
     }
@@ -343,25 +376,25 @@ fun TrackChart(
         ChartEmpty()
         return
     }
-    val trackKey = track.firstOrNull()?.activityId ?: track.size
-    var viewStart by remember(trackKey) { mutableStateOf(0f) }
-    var viewEnd by remember(trackKey) { mutableStateOf(1f) }
-    var selectedX by remember(trackKey) { mutableStateOf<Double?>(null) }
-    val startState = rememberUpdatedState(viewStart)
-    val endState = rememberUpdatedState(viewEnd)
-    val visible = remember(ordered, viewStart, viewEnd) {
-        ordered.map { (metric, series) -> metric to windowedSeries(series, viewStart, viewEnd) }
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(track.firstOrNull()?.activityId ?: track.size)
+    val fullMin = remember(ordered) { ordered.minOf { it.second.first().first } }
+    val fullMax = remember(ordered) { ordered.maxOf { it.second.last().first } }
+    val fullSpan = (fullMax - fullMin).coerceAtLeast(1e-3)
+    val x0 = fullMin + fullSpan * viewport.start
+    val x1 = fullMin + fullSpan * viewport.end
+    val visible = remember(ordered, x0, x1) {
+        ordered.map { (metric, series) -> metric to seriesBetween(series, x0, x1) }
             .filter { it.second.size >= 2 }
     }
     if (visible.isEmpty()) {
         ChartEmpty()
         return
     }
+    fun fractionOf(x: Double): Double = (x - fullMin) / fullSpan
+    val selectedX = viewport.selection?.let { fullMin + it.x * fullSpan }
     val primary = visible.first()
     val secondary = visible.getOrNull(1)
-    val minX = visible.minOf { it.second.minOf { p -> p.first } }
-    val maxX = visible.maxOf { it.second.maxOf { p -> p.first } }
-    val xSpan = (maxX - minX).coerceAtLeast(1e-3)
     val colors = MaterialTheme.colorScheme
     val grid = colors.outline.copy(alpha = 0.45f)
     val cursor = colors.onSurface
@@ -369,15 +402,28 @@ fun TrackChart(
     val primaryRange = primaryTicks.first() to primaryTicks.last()
     val secondaryTicks = secondary?.let { niceAxisTicks(it.second, it.first) }.orEmpty()
     val secondaryRange = secondaryTicks.takeIf { it.size >= 2 }?.let { it.first() to it.last() }
+    val readout = selectedX?.let { x ->
+        ChartReadout(
+            clockLabel(x),
+            visible.mapNotNull { (metric, series) ->
+                nearest(series, x)?.let { (_, value) ->
+                    ReadoutEntry(
+                        chartLineColor(metric),
+                        "${metric.shortTitle()} ${formatChartValue(metric, value)} ${metric.unit(metricUnits)}",
+                    )
+                }
+            },
+        )
+    }
 
-    Column(modifier.fillMaxWidth()) {
+    ChartFrame(mode, viewport, readout, cardHeight = 200.dp, modifier = modifier) { plot ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             AxisUnit(primary.first.unit(metricUnits), chartLineColor(primary.first))
             if (secondary != null) {
                 AxisUnit(secondary.first.unit(metricUnits), chartLineColor(secondary.first))
             }
         }
-        Row(Modifier.fillMaxWidth().height(200.dp)) {
+        Row(plot.fillMaxWidth()) {
             AxisLabels(
                 primaryTicks.reversed().map { formatChartTick(primary.first, it) },
                 color = chartLineColor(primary.first),
@@ -387,30 +433,8 @@ fun TrackChart(
                     .weight(1f)
                     .fillMaxHeight()
                     .clipToBounds()
-                    .pointerInput(trackKey) {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            val (start, end) = zoomWindow(
-                                startState.value, endState.value, centroid.x, size.width.toFloat(), pan.x, zoom,
-                            )
-                            viewStart = start
-                            viewEnd = end
-                        }
-                    }
-                    .pointerInput(visible, minX, xSpan) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                viewStart = 0f
-                                viewEnd = 1f
-                                selectedX = null
-                            },
-                            onTap = { offset ->
-                                val x = minX + (offset.x / size.width).coerceIn(0f, 1f) * xSpan
-                                selectedX = x
-                            },
-                        )
-                    },
+                    .chartGestures(viewport, mode, zoomInCard = true),
             ) {
-                if (visible.isEmpty()) return@Canvas
                 primaryTicks.forEach { v ->
                     val y = yPos(v, primaryRange.first, primaryRange.second, size.height)
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
@@ -422,8 +446,9 @@ fun TrackChart(
                     val line = chartLineColor(metric)
                     val path = Path()
                     val fill = Path()
+                    var lastPx = 0f
                     series.forEachIndexed { i, (x, y) ->
-                        val px = ((x - minX) / xSpan * size.width).toFloat()
+                        val px = viewport.xOf(fractionOf(x), size.width)
                         val py = yPos(y, range.first, range.second, size.height)
                         if (i == 0) {
                             path.moveTo(px, py)
@@ -433,16 +458,17 @@ fun TrackChart(
                             path.lineTo(px, py)
                             fill.lineTo(px, py)
                         }
+                        lastPx = px
                     }
                     if (index == 0) {
-                        fill.lineTo(size.width, size.height)
+                        fill.lineTo(lastPx, size.height)
                         fill.close()
                         drawPath(fill, Brush.verticalGradient(listOf(line.copy(alpha = 0.22f), Color.Transparent)))
                     }
                     drawPath(path, line, style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
                 }
                 selectedX?.let { x ->
-                    val px = ((x - minX) / xSpan * size.width).toFloat()
+                    val px = viewport.xOf(fractionOf(x), size.width)
                     drawLine(cursor.copy(alpha = 0.35f), Offset(px, 0f), Offset(px, size.height), 1.5.dp.toPx())
                     visible.forEachIndexed { index, (metric, series) ->
                         val pt = nearest(series, x) ?: return@forEachIndexed
@@ -450,8 +476,9 @@ fun TrackChart(
                         else if (index == 1 && secondaryRange != null) secondaryRange
                         else valueRange(series)
                         val py = yPos(pt.second, range.first, range.second, size.height)
-                        drawCircle(cursor, 5.dp.toPx(), Offset(px, py))
-                        drawCircle(chartLineColor(metric), 3.dp.toPx(), Offset(px, py))
+                        val ptx = viewport.xOf(fractionOf(pt.first), size.width)
+                        drawCircle(cursor, 5.dp.toPx(), Offset(ptx, py))
+                        drawCircle(chartLineColor(metric), 3.dp.toPx(), Offset(ptx, py))
                     }
                 }
             }
@@ -463,6 +490,9 @@ fun TrackChart(
                 )
             }
         }
+        if (mode.fullScreen) {
+            PositionedXLabels((0..4).map { i -> (i / 4f) to clockLabel(x0 + (x1 - x0) * i / 4.0) }, start = 46.dp)
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -470,71 +500,49 @@ fun TrackChart(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            visible.forEach { (metric, series) ->
-                val color = chartLineColor(metric)
-                val value = selectedX?.let { nearest(series, it)?.second }
+            visible.forEach { (metric, _) ->
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(chartLineColor(metric)))
                     Text(
-                        buildString {
-                            append(metric.shortTitle())
-                            if (value != null) {
-                                append(' ')
-                                append(formatChartValue(metric, value))
-                            }
-                            append(' ')
-                            append(metric.unit(metricUnits))
-                        },
+                        "${metric.shortTitle()} ${metric.unit(metricUnits)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.onSurfaceVariant,
                     )
                 }
             }
         }
-        Text(
-            if (viewEnd - viewStart < 0.999f) "Pinch to zoom · double-tap to reset" else "Pinch to zoom · tap a line for values",
-            Modifier.padding(start = 46.dp, top = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
-        )
+        if (!mode.fullScreen) CardChartHint(mode, zoomable = true)
     }
 }
 
-/** Pinch/pan maths shared by the zoomable track charts; fractions of the full x range. */
-private fun zoomWindow(
-    start: Float,
-    end: Float,
-    focusPx: Float,
-    widthPx: Float,
-    panPx: Float,
-    zoom: Float,
-): Pair<Float, Float> {
-    val w = widthPx.coerceAtLeast(1f)
-    val span = (end - start).coerceIn(0.05f, 1f)
-    val zooming = abs(zoom - 1f) > 0.001f
-    val newSpan = if (zooming) (span / zoom).coerceIn(0.05f, 1f) else span
-    val focus = (focusPx / w).coerceIn(0f, 1f)
-    val focusX = start + span * focus
-    var nextStart = focusX - newSpan * focus
-    var nextEnd = nextStart + newSpan
-    if (newSpan < 0.999f) {
-        val panFrac = -panPx / w * newSpan
-        nextStart += panFrac
-        nextEnd += panFrac
+/** The points of [series] (sorted by x) between [x0] and [x1], plus one on each side so lines reach the edges. */
+private fun seriesBetween(series: List<Pair<Double, Double>>, x0: Double, x1: Double): List<Pair<Double, Double>> {
+    val firstIn = series.indexOfFirst { it.first >= x0 }
+    val lastIn = series.indexOfLast { it.first <= x1 }
+    if (firstIn < 0 || lastIn < 0) return emptyList()
+    val from = (firstIn - 1).coerceAtLeast(0)
+    val to = (lastIn + 1).coerceAtMost(series.lastIndex)
+    return if (from <= to) series.subList(from, to + 1) else emptyList()
+}
+
+/** The line under a chart in a card that says what touching it does. */
+@Composable
+private fun CardChartHint(mode: ChartMode, zoomable: Boolean) {
+    val text = when {
+        mode.expand != null && zoomable -> "Tap for full screen · pinch to zoom"
+        mode.expand != null -> return
+        zoomable -> "Pinch to zoom"
+        else -> return
     }
-    if (nextStart < 0f) {
-        nextEnd -= nextStart
-        nextStart = 0f
-    }
-    if (nextEnd > 1f) {
-        nextStart -= nextEnd - 1f
-        nextEnd = 1f
-    }
-    val clampedStart = nextStart.coerceIn(0f, 0.95f)
-    return clampedStart to nextEnd.coerceIn(clampedStart + 0.05f, 1f)
+    Text(
+        text,
+        Modifier.padding(start = 46.dp, top = 2.dp),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+    )
 }
 
 /**
@@ -556,51 +564,31 @@ fun DotChart(
         ChartEmpty()
         return
     }
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(points)
     val groups = remember(points) { points.groupBy { dotColor(it.second) } }
-    var viewStart by remember(points) { mutableStateOf(0f) }
-    var viewEnd by remember(points) { mutableStateOf(1f) }
-    var selected by remember(points) { mutableStateOf<Pair<Double, Double>?>(null) }
-    val startState = rememberUpdatedState(viewStart)
-    val endState = rememberUpdatedState(viewEnd)
     val fullSpan = (xRange.endInclusive - xRange.start).coerceAtLeast(1e-3)
-    val x0 = xRange.start + fullSpan * viewStart
-    val xSpan = (fullSpan * (viewEnd - viewStart)).coerceAtLeast(1e-3)
+    val x0 = xRange.start + fullSpan * viewport.start
+    val xSpan = (fullSpan * viewport.span).coerceAtLeast(1e-3)
+    val selected = viewport.selection?.let { nearest(points, xRange.start + it.x * fullSpan) }
     val lo = ticks.first()
     val hi = ticks.last()
     val colors = MaterialTheme.colorScheme
     val grid = colors.outline.copy(alpha = 0.45f)
     val cursor = colors.onSurface
+    val readout = selected?.let { (x, y) ->
+        ChartReadout(clockLabel(x - xRange.start), listOf(ReadoutEntry(dotColor(y), valueLabel(y))))
+    }
 
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().height(200.dp)) {
+    ChartFrame(mode, viewport, readout, cardHeight = 200.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(ticks.reversed().map(tickLabel))
             Canvas(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight()
                     .clipToBounds()
-                    .pointerInput(points) {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            val (start, end) = zoomWindow(
-                                startState.value, endState.value, centroid.x, size.width.toFloat(), pan.x, zoom,
-                            )
-                            viewStart = start
-                            viewEnd = end
-                        }
-                    }
-                    .pointerInput(points, x0, xSpan) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                viewStart = 0f
-                                viewEnd = 1f
-                                selected = null
-                            },
-                            onTap = { offset ->
-                                val x = x0 + (offset.x / size.width).coerceIn(0f, 1f) * xSpan
-                                selected = nearest(points, x)
-                            },
-                        )
-                    },
+                    .chartGestures(viewport, mode, zoomInCard = true),
             ) {
                 ticks.forEach { v ->
                     val y = yPos(v, lo, hi, size.height)
@@ -646,13 +634,7 @@ fun DotChart(
                 )
             }
         }
-        Text(
-            selected?.let { (x, y) -> "${clockLabel(x - xRange.start)} · ${valueLabel(y)}" }
-                ?: if (viewEnd - viewStart < 0.999f) "Pinch to zoom · double-tap to reset" else "Pinch to zoom · tap for values",
-            Modifier.padding(start = 46.dp, top = 6.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
-        )
+        if (!mode.fullScreen) CardChartHint(mode, zoomable = true)
     }
 }
 
@@ -727,7 +709,8 @@ private fun formatChartTick(metric: ChartMetric, value: Double): String =
 /**
  * Vertical bars, one per point. With [stacks], each bar is split into segments, bottom first:
  * `stacks[i]` holds bar i's segment values (summing to its point's value), drawn in
- * [stackColors] by position.
+ * [stackColors] by position and named by [stackNames] when a bar is read full screen.
+ * [valueFormatter] formats a read value, [yFormatter] the axis.
  */
 @Composable
 fun BarChart(
@@ -738,37 +721,64 @@ fun BarChart(
     referenceColor: Color = Color(0xFF24357A),
     stacks: List<List<Double>>? = null,
     stackColors: List<Color> = emptyList(),
+    stackNames: List<String> = emptyList(),
     yFormatter: (Double) -> String = { String.format(Locale.US, "%.0f", it) },
+    valueFormatter: (Double) -> String = yFormatter,
 ) {
     val colors = MaterialTheme.colorScheme
     val fill = barColor ?: colors.primary
     val grid = colors.outline.copy(alpha = 0.45f)
+    val cursor = colors.onSurface
     val dataMax = points.maxOfOrNull { it.value } ?: 1.0
     val maxV = remember(points, referenceY) {
         niceMax(max(dataMax, referenceY ?: 0.0).coerceAtLeast(1.0))
     }
     val ticks = remember(maxV) { (0..4).map { maxV * it / 4.0 } }
+    if (points.isEmpty()) {
+        ChartEmpty()
+        return
+    }
+    val mode = rememberChartMode()
+    val n = points.size
+    val viewport = rememberChartViewport(points, minSpanFor(n))
+    val selectedIndex = viewport.selection?.let { (it.x * n).toInt().coerceIn(0, n - 1) }
+    val readout = selectedIndex?.let { i ->
+        val p = points[i]
+        ChartReadout(
+            p.label.ifBlank { dateLabel(p.millis) },
+            buildList {
+                add(ReadoutEntry(null, valueFormatter(p.value)))
+                stacks?.getOrNull(i)?.forEachIndexed { k, v ->
+                    if (v > 0) {
+                        val name = stackNames.getOrNull(k)
+                        add(ReadoutEntry(stackColors.getOrElse(k) { fill }, listOfNotNull(name, valueFormatter(v)).joinToString(" ")))
+                    }
+                }
+            },
+        )
+    }
 
-    Column(modifier.fillMaxWidth()) {
-        if (points.isEmpty()) {
-            ChartEmpty()
-            return@Column
-        }
-        Row(Modifier.fillMaxWidth().height(180.dp)) {
+    ChartFrame(mode, viewport, readout, cardHeight = 180.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(ticks.reversed().map(yFormatter))
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds().chartGestures(viewport, mode)) {
                 ticks.forEach { v ->
                     val y = size.height * (1f - (v / maxV).toFloat())
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                 }
-                val slot = size.width / points.size
+                val slot = size.width / (n * viewport.span)
                 val gap = (slot * 0.34f).coerceIn(6f, 14f)
                 val barW = (slot - gap).coerceAtLeast(4f)
                 val radius = 8.dp.toPx()
+                selectedIndex?.let { i ->
+                    drawRect(cursor.copy(alpha = 0.08f), Offset(viewport.xOf(i.toDouble() / n, size.width), 0f), Size(slot, size.height))
+                }
                 points.forEachIndexed { i, p ->
+                    val slotLeft = viewport.xOf(i.toDouble() / n, size.width)
+                    if (slotLeft > size.width || slotLeft + slot < 0f) return@forEachIndexed
                     val h = (p.value / maxV * size.height).toFloat()
                     if (h <= 0f) return@forEachIndexed
-                    val left = i * slot + (slot - barW) / 2f
+                    val left = slotLeft + (slot - barW) / 2f
                     val segments = stacks?.getOrNull(i)
                     if (segments != null) {
                         drawStackedBar(segments, stackColors, fill, left, barW, maxV, radius)
@@ -794,7 +804,11 @@ fun BarChart(
                 }
             }
         }
-        ChartXLabels(points.map { it.label }, centered = true)
+        if (mode.fullScreen) {
+            PositionedXLabels(visibleIndexLabels(points.map { it.label }, viewport, centered = true))
+        } else {
+            ChartXLabels(points.map { it.label }, centered = true)
+        }
     }
 }
 
@@ -804,6 +818,10 @@ data class ChartLine(
     val dashed: Boolean = false,
 )
 
+/**
+ * Lines over evenly spaced points (one per distinct time), with optional dashed [extra] lines and
+ * a [band]. [valueFormatter] formats a read value, [yFormatter] the axis.
+ */
 @Composable
 fun LineChart(
     points: List<TrendPoint>,
@@ -814,10 +832,12 @@ fun LineChart(
     yMin: Double? = null,
     yMax: Double? = null,
     yFormatter: (Double) -> String = { String.format(Locale.US, "%.0f", it) },
+    valueFormatter: (Double) -> String = yFormatter,
 ) {
     val colors = MaterialTheme.colorScheme
     val stroke = lineColor ?: colors.primary
     val grid = colors.outline.copy(alpha = 0.45f)
+    val cursor = colors.onSurface
     val lines = listOf(ChartLine(points, stroke)) + extra
     val allPoints = remember(points, extra, band) {
         lines.flatMap { it.points } + (band?.first.orEmpty()) + (band?.second.orEmpty())
@@ -842,15 +862,35 @@ fun LineChart(
         val byTime = allPoints.associate { it.millis to it.label }
         times.map { byTime[it].orEmpty() }
     }
+    if (times.isEmpty()) {
+        ChartEmpty()
+        return
+    }
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(times, minSpanFor(times.size))
+    fun fractionOf(index: Int): Double = if (times.size <= 1) 0.5 else index.toDouble() / times.lastIndex
+    val selectedIndex = viewport.selection?.let { (it.x * times.lastIndex).roundToInt().coerceIn(0, times.lastIndex) }
+    val readout = selectedIndex?.let { i ->
+        val t = times[i]
+        val keyed = lines.size > 1 || band != null
+        ChartReadout(
+            labels[i].ifBlank { dateLabel(t) },
+            lines.mapNotNull { line ->
+                line.points.firstOrNull { it.millis == t }?.let { ReadoutEntry(line.color.takeIf { keyed }, valueFormatter(it.value)) }
+            } + listOfNotNull(
+                band?.let { (low, high) ->
+                    val lo = low.firstOrNull { it.millis == t } ?: return@let null
+                    val hi = high.firstOrNull { it.millis == t } ?: return@let null
+                    ReadoutEntry(stroke.copy(alpha = 0.35f), formatRange(valueFormatter(lo.value), valueFormatter(hi.value)))
+                },
+            ),
+        )
+    }
 
-    Column(modifier.fillMaxWidth()) {
-        if (times.isEmpty()) {
-            ChartEmpty()
-            return@Column
-        }
-        Row(Modifier.fillMaxWidth().height(180.dp)) {
+    ChartFrame(mode, viewport, readout, cardHeight = 180.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(ticks.reversed().map(yFormatter))
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds().chartGestures(viewport, mode)) {
                 ticks.forEach { v ->
                     val y = size.height * (1f - ((v - minV) / (maxV - minV)).toFloat())
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
@@ -858,8 +898,7 @@ fun LineChart(
                 fun xAt(millis: Long): Float {
                     val found = times.binarySearch(millis)
                     val i = if (found >= 0) found else (-found - 1).coerceIn(0, times.lastIndex)
-                    return if (times.size == 1) size.width / 2f
-                    else i.toFloat() / times.lastIndex * size.width
+                    return if (times.size == 1) size.width / 2f else viewport.xOf(fractionOf(i), size.width)
                 }
                 fun yAt(value: Double): Float =
                     size.height * (1f - ((value - minV) / (maxV - minV)).toFloat())
@@ -881,6 +920,7 @@ fun LineChart(
                         drawPath(fill, stroke.copy(alpha = 0.18f))
                     }
                 }
+                val inView = times.indices.count { viewport.shows(fractionOf(it)) }
                 lines.filter { it.points.isNotEmpty() }.forEach { line ->
                     val ordered = line.points.sortedBy { it.millis }
                     if (ordered.size == 1) {
@@ -905,21 +945,40 @@ fun LineChart(
                                 },
                             ),
                         )
-                        if (ordered.size <= 16 && !line.dashed) {
+                        if (inView <= 16 && !line.dashed) {
                             ordered.forEach { p ->
                                 drawCircle(line.color, 3.dp.toPx(), Offset(xAt(p.millis), yAt(p.value)))
                             }
                         }
                     }
                 }
+                selectedIndex?.let { i ->
+                    val t = times[i]
+                    val x = xAt(t)
+                    drawLine(cursor.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+                    lines.forEach { line ->
+                        val p = line.points.firstOrNull { it.millis == t } ?: return@forEach
+                        drawCircle(cursor, 5.dp.toPx(), Offset(x, yAt(p.value)))
+                        drawCircle(line.color, 3.dp.toPx(), Offset(x, yAt(p.value)))
+                    }
+                }
             }
         }
-        ChartXLabels(labels)
+        if (mode.fullScreen && times.size > 1) {
+            PositionedXLabels(visibleIndexLabels(labels, viewport, centered = false))
+        } else {
+            ChartXLabels(labels)
+        }
     }
 }
 
 enum class TimedChartStyle { AREA, LINE, BARS, STAGES }
 
+/**
+ * A day's samples over clock time. Full screen, zooming in draws the samples in view at full
+ * detail instead of the thinned-out series the whole day uses. [valueFormatter] formats a read
+ * value, [yFormatter] the axis.
+ */
 @Composable
 fun TimedSeriesChart(
     points: List<TrendPoint>,
@@ -934,15 +993,16 @@ fun TimedSeriesChart(
     referenceY: Double? = null,
     referenceColor: Color = Color(0xFF24357A),
     yFormatter: (Double) -> String = { String.format(Locale.US, "%.0f", it) },
+    valueFormatter: (Double) -> String = yFormatter,
 ) {
     val colors = MaterialTheme.colorScheme
     val stroke = lineColor ?: colors.primary
     val grid = colors.outline.copy(alpha = 0.45f)
-    val drawn = remember(points, style) {
-        val sorted = points.sortedBy { it.millis }
-        if (style == TimedChartStyle.AREA || style == TimedChartStyle.LINE) downsampleSeries(sorted) else sorted
-    }
-    val values = remember(drawn, referenceY) { drawn.map { it.value } + listOfNotNull(referenceY) }
+    val cursor = colors.onSurface
+    val continuous = style == TimedChartStyle.AREA || style == TimedChartStyle.LINE
+    val sorted = remember(points) { points.sortedBy { it.millis } }
+    val overview = remember(sorted, continuous) { if (continuous) downsampleSeries(sorted) else sorted }
+    val values = remember(overview, referenceY) { overview.map { it.value } + listOfNotNull(referenceY) }
     val rawMin = yMin ?: values.minOrNull() ?: 0.0
     val rawMax = yMax ?: values.maxOrNull() ?: 1.0
     val ticks = remember(rawMin, rawMax, fromZero, yLabels, yMin, yMax) {
@@ -959,43 +1019,104 @@ fun TimedSeriesChart(
             }
         }
     }
+    if (sorted.isEmpty()) {
+        ChartEmpty()
+        return
+    }
     val minV = if (yLabels != null) -0.5 else ticks.first()
     val maxV = if (yLabels != null) (yLabels.size - 0.5) else ticks.last().coerceAtLeast(minV + 1e-6)
-    val minT = drawn.minOfOrNull { it.millis } ?: 0L
-    val maxT = drawn.maxOfOrNull { it.millis } ?: 1L
-    val avgGap = drawn.zipWithNext { a, b -> (b.millis - a.millis).coerceAtLeast(1L) }
+    val minT = overview.first().millis
+    val maxT = overview.last().millis
+    val avgGap = overview.zipWithNext { a, b -> (b.millis - a.millis).coerceAtLeast(1L) }
         .takeIf { it.isNotEmpty() }?.average()?.toLong() ?: 15 * 60 * 1000L
     val endT = maxT + avgGap
     val span = (endT - minT).coerceAtLeast(1L)
-    val xTickLabels = remember(minT, endT) { timeAxisLabels(minT, endT) }
-
-    Column(modifier.fillMaxWidth()) {
-        if (drawn.isEmpty()) {
-            ChartEmpty()
-            return@Column
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(points, minSpanFor(sorted.size))
+    fun fractionOf(t: Long): Double = (t - minT).toDouble() / span
+    val viewStart = minT + (span * viewport.start.toDouble()).toLong()
+    val viewEnd = minT + (span * viewport.end.toDouble()).toLong()
+    val zoomed = viewport.zoomed
+    val drawn = remember(sorted, overview, continuous, viewStart, viewEnd, zoomed) {
+        if (!zoomed) {
+            overview
+        } else {
+            val firstIn = sorted.indexOfFirst { it.millis >= viewStart }.let { if (it < 0) sorted.lastIndex else it }
+            val lastIn = sorted.indexOfLast { it.millis <= viewEnd }.let { if (it < 0) 0 else it }
+            val from = (firstIn - 1).coerceAtLeast(0)
+            val to = (lastIn + 1).coerceAtMost(sorted.lastIndex)
+            val slice = if (from <= to) sorted.subList(from, to + 1) else sorted
+            if (continuous) downsampleSeries(slice) else slice
         }
-        Row(Modifier.fillMaxWidth().height(if (style == TimedChartStyle.STAGES) 132.dp else 180.dp)) {
+    }
+    // The sample being read: the nearest one on a line, the one whose bar holds the time on bars.
+    val selected = viewport.selection?.let { s ->
+        val t = minT + (span * s.x.toDouble()).toLong()
+        val found = sorted.binarySearchBy(t) { it.millis }
+        val i = if (found >= 0) {
+            found
+        } else {
+            val after = -found - 1
+            when {
+                !continuous -> (after - 1).coerceIn(0, sorted.lastIndex)
+                after <= 0 -> 0
+                after > sorted.lastIndex -> sorted.lastIndex
+                t - sorted[after - 1].millis <= sorted[after].millis - t -> after - 1
+                else -> after
+            }
+        }
+        i
+    }
+    val readout = selected?.let { i ->
+        val p = sorted[i]
+        val clock = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
+        val title = if (continuous) {
+            clock.format(Instant.ofEpochMilli(p.millis))
+        } else {
+            val next = sorted.getOrNull(i + 1)?.millis ?: endT
+            "${clock.format(Instant.ofEpochMilli(p.millis))}–${clock.format(Instant.ofEpochMilli(next))}"
+        }
+        val text = yLabels?.getOrNull(p.value.roundToInt()) ?: valueFormatter(p.value)
+        val key = if (style == TimedChartStyle.STAGES) stageColors.getOrNull(p.value.roundToInt()) else null
+        ChartReadout(title, listOf(ReadoutEntry(key, text)))
+    }
+
+    ChartFrame(
+        mode,
+        viewport,
+        readout,
+        cardHeight = if (style == TimedChartStyle.STAGES) 132.dp else 180.dp,
+        modifier = modifier,
+    ) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(
                 if (yLabels != null) yLabels.reversed() else ticks.reversed().map(yFormatter),
                 // Stage names ("Awake") are wider than numeric ticks.
                 width = if (yLabels != null) 60.dp else 46.dp,
+                rows = yLabels != null,
             )
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds().chartGestures(viewport, mode)) {
                 if (yLabels == null) {
                     ticks.forEach { v ->
                         val y = size.height * (1f - ((v - minV) / (maxV - minV)).toFloat())
                         drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                     }
                 }
-                fun xAt(t: Long): Float = ((t - minT).toFloat() / span) * size.width
+                fun xAt(t: Long): Float = viewport.xOf(fractionOf(t), size.width)
                 fun yAt(value: Double): Float =
                     size.height * (1f - ((value - minV) / (maxV - minV)).toFloat())
+                fun nextOf(i: Int): Long = drawn.getOrNull(i + 1)?.millis ?: endT
+                selected?.takeIf { !continuous }?.let { i ->
+                    val left = xAt(sorted[i].millis)
+                    val right = xAt(sorted.getOrNull(i + 1)?.millis ?: endT)
+                    drawRect(cursor.copy(alpha = 0.1f), Offset(left, 0f), Size((right - left).coerceAtLeast(2f), size.height))
+                }
                 when (style) {
                     TimedChartStyle.BARS -> {
                         drawn.forEachIndexed { i, p ->
-                            val next = drawn.getOrNull(i + 1)?.millis ?: endT
                             val left = xAt(p.millis)
-                            val right = xAt(next)
+                            val right = xAt(nextOf(i))
+                            if (right < 0f || left > size.width) return@forEachIndexed
                             val gap = (right - left) * 0.12f
                             val w = (right - left - gap).coerceAtLeast(1f)
                             val top = yAt(p.value).coerceAtMost(size.height - 2f)
@@ -1017,14 +1138,16 @@ fun TimedSeriesChart(
                     TimedChartStyle.STAGES -> {
                         val rowH = size.height / (yLabels?.size ?: 4).coerceAtLeast(1)
                         drawn.forEachIndexed { i, p ->
-                            val next = drawn.getOrNull(i + 1)?.millis ?: endT
+                            val left = xAt(p.millis)
+                            val right = xAt(nextOf(i))
+                            if (right < 0f || left > size.width) return@forEachIndexed
                             val level = p.value.roundToInt().coerceIn(0, (yLabels?.size ?: 4) - 1)
                             val color = stageColors.getOrElse(level) { stroke }
                             val top = size.height - (level + 1) * rowH + rowH * 0.14f
                             drawRoundRect(
                                 color,
-                                Offset(xAt(p.millis), top),
-                                Size((xAt(next) - xAt(p.millis)).coerceAtLeast(2f), rowH * 0.72f),
+                                Offset(left, top),
+                                Size((right - left).coerceAtLeast(2f), rowH * 0.72f),
                                 CornerRadius(4.dp.toPx(), 4.dp.toPx()),
                             )
                         }
@@ -1075,33 +1198,83 @@ fun TimedSeriesChart(
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12.dp.toPx(), 8.dp.toPx())),
                     )
                 }
+                selected?.takeIf { continuous }?.let { i ->
+                    val p = sorted[i]
+                    val x = xAt(p.millis)
+                    drawLine(cursor.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+                    drawCircle(cursor, 5.dp.toPx(), Offset(x, yAt(p.value)))
+                    drawCircle(stroke, 3.dp.toPx(), Offset(x, yAt(p.value)))
+                }
             }
         }
-        TimedXLabels(xTickLabels, start = if (yLabels != null) 54.dp else 40.dp)
+        PositionedXLabels(timeAxisLabels(viewStart, viewEnd), start = if (yLabels != null) 60.dp else 46.dp)
     }
 }
 
 @Composable
-private fun TimedXLabels(ticks: List<Pair<Float, String>>, start: Dp = 40.dp) {
+/** The x axis labels at [ticks] (fractions of the plot width); [start] is the y axis width, so they line up with the plot. */
+internal fun PositionedXLabels(ticks: List<Pair<Float, String>>, start: Dp = 46.dp) {
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = start, top = 6.dp).height(18.dp)) {
-        ticks.forEach { (frac, label) ->
-            Text(
-                label,
-                modifier = when {
-                    frac <= 0.02f -> Modifier.align(Alignment.TopStart)
-                    frac >= 0.98f -> Modifier.align(Alignment.TopEnd)
-                    else -> Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = (maxWidth * frac - 14.dp).coerceAtLeast(0.dp))
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = labelColor,
-                maxLines = 1,
-            )
+    val shown = ticks.filter { it.first in -0.001f..1.001f }
+    // Each label is centred on its position, and kept inside the plot so none is cut off.
+    Layout(
+        content = {
+            shown.forEach { (_, label) ->
+                Text(label, style = MaterialTheme.typography.labelSmall, color = labelColor, maxLines = 1)
+            }
+        },
+        modifier = Modifier.fillMaxWidth().padding(start = start, top = 6.dp).height(18.dp),
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0, minHeight = 0)) }
+        layout(width, constraints.maxHeight) {
+            placeables.forEachIndexed { i, p ->
+                val frac = shown[i].first
+                val x = when {
+                    frac <= 0.02f -> 0
+                    frac >= 0.98f -> width - p.width
+                    else -> (width * frac - p.width / 2f).roundToInt()
+                }
+                p.placeRelative(x.coerceIn(0, (width - p.width).coerceAtLeast(0)), 0)
+            }
         }
     }
 }
+
+/**
+ * Labels for the points of an evenly spaced chart that are in [viewport]: the [xLabelIndices]
+ * spacing over the visible ones, positioned as fractions of the plot width.
+ */
+internal fun visibleIndexLabels(labels: List<String>, viewport: ChartViewport, centered: Boolean): List<Pair<Float, String>> {
+    val n = labels.size
+    if (n == 0) return emptyList()
+    fun frac(i: Int): Double = when {
+        centered -> (i + 0.5) / n
+        n == 1 -> 0.5
+        else -> i.toDouble() / (n - 1)
+    }
+    val inView = labels.indices.filter { viewport.shows(frac(it)) }
+    if (inView.isEmpty()) return emptyList()
+    return xLabelIndices(inView.size).map { k ->
+        val i = inView[k]
+        viewport.xOf(frac(i), 1f) to labels[i]
+    }
+}
+
+/**
+ * "58–72 bpm" rather than "58 bpm–72 bpm": a unit both ends share is written once. Only a trailing
+ * word without digits counts as a unit, so "7h 02m"–"8h 02m" stays whole.
+ */
+internal fun formatRange(low: String, high: String): String {
+    val unit = high.substringAfterLast(' ', "")
+    val shared = unit.isNotEmpty() && unit.none { it.isDigit() } && low.endsWith(" $unit")
+    return if (shared) "${low.removeSuffix(" $unit")}–$high" else "$low–$high"
+}
+
+/** "8 Nov 2026", for points without a label of their own. */
+internal fun dateLabel(millis: Long): String =
+    DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault()).withZone(ZoneId.systemDefault())
+        .format(Instant.ofEpochMilli(millis))
 
 private fun timeAxisLabels(minMs: Long, maxMs: Long): List<Pair<Float, String>> {
     val fmt = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
@@ -1138,36 +1311,20 @@ internal fun xLabelIndices(size: Int): List<Int> {
 @Composable
 private fun ChartXLabels(
     labels: List<String>,
-    modifier: Modifier = Modifier,
     centered: Boolean = false,
 ) {
-    val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val indices = remember(labels.size) { xLabelIndices(labels.size) }
-    BoxWithConstraints(modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(18.dp)) {
-        if (labels.isEmpty()) return@BoxWithConstraints
-        val n = labels.size
-        val last = n - 1
-        indices.forEach { i ->
+    val n = labels.size
+    PositionedXLabels(
+        indices.map { i ->
             val frac = when {
                 n <= 1 -> 0.5f
                 centered -> (i + 0.5f) / n
-                else -> i.toFloat() / last
+                else -> i.toFloat() / (n - 1)
             }
-            Text(
-                labels[i],
-                modifier = when {
-                    !centered && i == 0 -> Modifier.align(Alignment.TopStart)
-                    !centered && i == last -> Modifier.align(Alignment.TopEnd)
-                    else -> Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = (maxWidth * frac - 14.dp).coerceAtLeast(0.dp))
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = labelColor,
-                maxLines = 1,
-            )
-        }
-    }
+            frac to labels[i]
+        },
+    )
 }
 
 @Composable
@@ -1178,34 +1335,52 @@ fun HistogramChart(
 ) {
     val colors = MaterialTheme.colorScheme
     val grid = colors.outline.copy(alpha = 0.45f)
+    val cursor = colors.onSurface
     val labelColor = colors.onSurfaceVariant
     val maxC = bins.maxOfOrNull { it.count }?.coerceAtLeast(1) ?: 1
     val maxV = niceMax(maxC.toDouble())
     val ticks = remember(maxV) { (0..4).map { maxV * it / 4.0 } }
+    if (bins.isEmpty()) {
+        ChartEmpty()
+        return
+    }
+    val mode = rememberChartMode()
+    val n = bins.size
+    val viewport = rememberChartViewport(bins, minSpanFor(n))
+    fun binColor(i: Int) = metricColor(i / max(1f, (n - 1).toFloat()))
+    val selectedIndex = viewport.selection?.let { (it.x * n).toInt().coerceIn(0, n - 1) }
+    val readout = selectedIndex?.let { i ->
+        val b = bins[i]
+        ChartReadout(
+            // Bin labels already end in the unit ("17–23 km").
+            if (xUnit.isBlank() || b.label.endsWith(xUnit)) b.label else "${b.label} $xUnit",
+            listOf(ReadoutEntry(binColor(i), if (b.count == 1) "1 activity" else "${b.count} activities")),
+        )
+    }
 
-    Column(modifier.fillMaxWidth()) {
-        if (bins.isEmpty()) {
-            ChartEmpty()
-            return@Column
-        }
-        Row(Modifier.fillMaxWidth().height(160.dp)) {
+    ChartFrame(mode, viewport, readout, cardHeight = 160.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(ticks.reversed().map { String.format(Locale.US, "%.0f", it) })
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds().chartGestures(viewport, mode)) {
                 ticks.forEach { v ->
                     val y = size.height * (1f - (v / maxV).toFloat())
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                 }
-                val slot = size.width / bins.size
+                val slot = size.width / (n * viewport.span)
                 val gap = (slot * 0.28f).coerceIn(4f, 10f)
                 val barW = (slot - gap).coerceAtLeast(3f)
                 val radius = 6.dp.toPx()
+                selectedIndex?.let { i ->
+                    drawRect(cursor.copy(alpha = 0.08f), Offset(viewport.xOf(i.toDouble() / n, size.width), 0f), Size(slot, size.height))
+                }
                 bins.forEachIndexed { i, b ->
+                    val slotLeft = viewport.xOf(i.toDouble() / n, size.width)
+                    if (slotLeft > size.width || slotLeft + slot < 0f) return@forEachIndexed
                     val h = (b.count / maxV * size.height).toFloat()
                     if (h <= 0f) return@forEachIndexed
-                    val left = i * slot + (slot - barW) / 2f
                     drawTopRoundedBar(
-                        metricColor(i / max(1f, (bins.size - 1).toFloat())),
-                        left,
+                        binColor(i),
+                        slotLeft + (slot - barW) / 2f,
                         size.height - h.coerceAtLeast(2f),
                         barW,
                         h.coerceAtLeast(2f),
@@ -1214,7 +1389,12 @@ fun HistogramChart(
                 }
             }
         }
-        ChartXLabels(bins.map { it.label.substringBefore(' ') }, centered = true)
+        val binLabels = bins.map { it.label.substringBefore(' ') }
+        if (mode.fullScreen) {
+            PositionedXLabels(visibleIndexLabels(binLabels, viewport, centered = true))
+        } else {
+            ChartXLabels(binLabels, centered = true)
+        }
         if (xUnit.isNotBlank()) {
             Text(
                 xUnit,
@@ -1227,48 +1407,117 @@ fun HistogramChart(
     }
 }
 
+/**
+ * One dot per activity. [xFormatter] labels x values (full screen only), [yFormatter] the y axis,
+ * [yValueFormatter] a read y value.
+ */
 @Composable
-fun ScatterChart(points: List<ScatterPoint>, modifier: Modifier = Modifier) {
+fun ScatterChart(
+    points: List<ScatterPoint>,
+    modifier: Modifier = Modifier,
+    xFormatter: (Double) -> String = ::formatTick,
+    yFormatter: (Double) -> String = ::formatTick,
+    yValueFormatter: (Double) -> String = yFormatter,
+) {
     val colors = MaterialTheme.colorScheme
     val grid = colors.outline.copy(alpha = 0.45f)
+    val cursor = colors.onSurface
     val minX = points.minOfOrNull { it.x } ?: 0.0
     val maxX = points.maxOfOrNull { it.x } ?: 1.0
     val minY = points.minOfOrNull { it.y } ?: 0.0
     val maxY = points.maxOfOrNull { it.y } ?: 1.0
     val yTicks = remember(minY, maxY) { axisTicks(minY, maxY, 4) }
-    val ySpan = (maxY - minY).coerceAtLeast(1e-6)
+    // Dots and grid lines share the ticks' range, so both line up with the axis labels.
+    val yLow = yTicks.first()
+    val ySpan = (yTicks.last() - yLow).coerceAtLeast(1e-6)
     val xSpan = (maxX - minX).coerceAtLeast(1e-6)
-
-    Column(modifier.fillMaxWidth()) {
-        if (points.size < 2) {
-            ChartEmpty("Need more activities")
-            return@Column
+    if (points.size < 2) {
+        ChartEmpty("Need more activities")
+        return
+    }
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(points)
+    var plotSize by remember { mutableStateOf(IntSize.Zero) }
+    fun xPx(p: ScatterPoint, width: Float): Float = viewport.xOf((p.x - minX) / xSpan, width - 16f) + 8f
+    fun yPx(p: ScatterPoint, height: Float): Float = (height * (1.0 - (p.y - yLow) / ySpan)).toFloat()
+    // The dot nearest the finger on screen.
+    val selected = viewport.selection?.takeIf { plotSize.width > 0 }?.let { s ->
+        val w = plotSize.width.toFloat()
+        val h = plotSize.height.toFloat()
+        val fx = viewport.xOf(s.x.toDouble(), w)
+        val fy = s.y * h
+        points.minByOrNull { p ->
+            val dx = xPx(p, w) - fx
+            val dy = yPx(p, h) - fy
+            dx * dx + dy * dy
         }
-        Row(Modifier.fillMaxWidth().height(180.dp)) {
-            AxisLabels(yTicks.reversed().map { formatTick(it) })
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+    }
+    val readout = selected?.let { p ->
+        ChartReadout(
+            p.type.displayName,
+            listOf(ReadoutEntry(null, xFormatter(p.x)), ReadoutEntry(null, yValueFormatter(p.y))),
+        )
+    }
+
+    ChartFrame(mode, viewport, readout, cardHeight = 180.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
+            AxisLabels(yTicks.reversed().map(yFormatter))
+            Canvas(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clipToBounds()
+                    .onSizeChanged { plotSize = it }
+                    .chartGestures(viewport, mode),
+            ) {
                 yTicks.forEach { v ->
-                    val y = size.height * (1f - ((v - minY) / ySpan).toFloat())
+                    val y = size.height * (1f - ((v - yLow) / ySpan).toFloat())
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                 }
                 points.forEach { p ->
-                    val px = (((p.x - minX) / xSpan) * (size.width - 16f) + 8f).toFloat()
-                    val py = (size.height - 8f - (p.y - minY) / ySpan * (size.height - 16f)).toFloat()
-                    drawCircle(p.type.colorArgb.toComposeColor(), 2.dp.toPx(), Offset(px, py))
+                    drawCircle(p.type.colorArgb.toComposeColor(), 2.dp.toPx(), Offset(xPx(p, size.width), yPx(p, size.height)))
+                }
+                selected?.let { p ->
+                    val center = Offset(xPx(p, size.width), yPx(p, size.height))
+                    drawCircle(cursor, 6.dp.toPx(), center)
+                    drawCircle(p.type.colorArgb.toComposeColor(), 4.dp.toPx(), center)
                 }
             }
+        }
+        if (mode.fullScreen) {
+            val x0 = minX + xSpan * viewport.start
+            val x1 = minX + xSpan * viewport.end
+            PositionedXLabels((0..4).map { i -> (i / 4f) to xFormatter(x0 + (x1 - x0) * i / 4.0) }, start = 46.dp)
         }
     }
 }
 
+/**
+ * Y axis labels, top to bottom. Spread from the top edge to the bottom one, like grid lines; with
+ * [rows], centred on equal rows instead, for charts whose labels name bands (sleep stages).
+ */
 @Composable
 internal fun AxisLabels(
     labels: List<String>,
     color: Color = Color.Unspecified,
     alignEnd: Boolean = true,
     width: Dp = 46.dp,
+    rows: Boolean = false,
 ) {
     val labelColor = if (color == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else color
+    if (rows) {
+        Column(Modifier.width(width).fillMaxHeight().padding(horizontal = 4.dp)) {
+            labels.forEach {
+                Box(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentAlignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = labelColor, maxLines = 1)
+                }
+            }
+        }
+        return
+    }
     Column(
         Modifier.width(width).fillMaxHeight().padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.SpaceBetween,

@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -182,7 +183,7 @@ fun HealthScreen(
     onCheckCharts: (String) -> Unit,
     onCancelSync: () -> Unit,
 ) {
-    var tab by remember { mutableStateOf(HealthTab.DAY) }
+    var tab by rememberSaveable { mutableStateOf(HealthTab.DAY) }
     Column(Modifier.fillMaxSize()) {
         GarminSyncStatus(garminSync, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), onCancel = onCancelSync)
         TabRow(selectedTabIndex = HealthTab.entries.indexOf(tab), divider = {}) {
@@ -356,7 +357,7 @@ private fun HealthDayTab(
 
 @Composable
 private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
-    var range by remember { mutableStateOf(HealthRange.MONTH) }
+    var range by rememberSaveable { mutableStateOf(HealthRange.MONTH) }
     val window = remember(days, range) { days.inRange(range) }
     val trends = remember(window, fmt.metric, range) {
         HealthStatsOrder.associateWith { metric -> healthTrend(window, metric, fmt, range) }
@@ -412,6 +413,7 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                         },
                         band = if (minHr.isNotEmpty() && maxHr.isNotEmpty()) minHr to maxHr else null,
                         yFormatter = { String.format(Locale.US, "%.0f", it) },
+                        valueFormatter = { fmt.heartRate(it) },
                     )
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -472,6 +474,7 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                         barColor = metric.color,
                         referenceY = goal,
                         yFormatter = { metric.tick(it, fmt) },
+                        valueFormatter = { metric.format(it, fmt) },
                     )
                     HealthChartStyle.LINE -> LineChart(
                         points,
@@ -479,6 +482,7 @@ private fun HealthStatsTab(days: List<DailyHealth>, fmt: Formatters) {
                         yMin = metric.yMin,
                         yMax = metric.yMax,
                         yFormatter = { metric.tick(it, fmt) },
+                        valueFormatter = { metric.format(it, fmt) },
                     )
                 }
                 if (goal != null) {
@@ -550,8 +554,10 @@ private fun SleepTrendCard(window: List<DailyHealth>, range: HealthRange, unit: 
             barColor = SleepUnstagedColor,
             stacks = stacks,
             stackColors = SleepStageColors + SleepUnstagedColor,
+            stackNames = SleepStageNames + "No stages",
             // Hours; the ticks fall on 2.5 h steps, which "%.0f" would round to 3 and 8.
             yFormatter = { if (it % 1.0 == 0.0) String.format(Locale.US, "%.0f", it) else String.format(Locale.US, "%.1f", it) },
+            valueFormatter = { formatSleepDuration(it * 3600.0) },
         )
         SleepStageLegend(extra = if (unstaged) listOf("No stages" to SleepUnstagedColor) else emptyList())
         if (unit != "day") {
@@ -633,6 +639,7 @@ private fun HrvTrendCard(
             extra = if (weekly.isNotEmpty()) listOf(ChartLine(weekly, Color(0xFF24357A), dashed = true)) else emptyList(),
             band = baseline,
             yFormatter = { String.format(Locale.US, "%.0f", it) },
+            valueFormatter = ::formatHrv,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             // Above a month the points are weekly or monthly means of Garmin's nightly values.

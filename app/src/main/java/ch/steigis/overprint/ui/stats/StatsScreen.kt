@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -48,9 +49,9 @@ private enum class HistField(val label: String, val unit: String) {
 
 @Composable
 fun StatsScreen(activities: List<Activity>, fmt: Formatters) {
-    var type by remember { mutableStateOf<ActivityType?>(null) }
-    var year by remember { mutableStateOf<Int?>(null) }
-    var hist by remember { mutableStateOf(HistField.DISTANCE) }
+    var type by rememberSaveable { mutableStateOf<ActivityType?>(null) }
+    var year by rememberSaveable { mutableStateOf<Int?>(null) }
+    var hist by rememberSaveable { mutableStateOf(HistField.DISTANCE) }
     val byType = remember(activities, type) {
         if (type == null) activities else activities.filter { it.type == type }
     }
@@ -120,14 +121,22 @@ fun StatsScreen(activities: List<Activity>, fmt: Formatters) {
             headline = "${formatLatest(weekly)} $unit",
             subtitle = trendSubtitle(weekly, "week"),
         ) {
-            BarChart(weekly, yFormatter = { String.format(Locale.US, "%.0f", it) })
+            BarChart(
+                weekly,
+                yFormatter = { String.format(Locale.US, "%.0f", it) },
+                valueFormatter = { String.format(Locale.US, "%.1f %s", it, unit) },
+            )
         }
         ChartCard(
             title = "Monthly distance",
             headline = "${formatLatest(monthly)} $unit",
             subtitle = trendSubtitle(monthly, "month"),
         ) {
-            BarChart(monthly, yFormatter = { String.format(Locale.US, "%.0f", it) })
+            BarChart(
+                monthly,
+                yFormatter = { String.format(Locale.US, "%.0f", it) },
+                valueFormatter = { String.format(Locale.US, "%.1f %s", it, unit) },
+            )
         }
         ChartCard(
             title = "Distance (${unit})",
@@ -157,7 +166,16 @@ fun StatsScreen(activities: List<Activity>, fmt: Formatters) {
             title = "Heart rate vs pace",
             subtitle = "Each point is an activity with a plausible heart rate and pace.",
         ) {
-            ScatterChart(scatter)
+            ScatterChart(
+                scatter,
+                xFormatter = { String.format(Locale.US, "%.0f bpm", it) },
+                // Pace per km or mile, as m:ss.
+                yFormatter = { secPerKm ->
+                    val total = (if (fmt.metric) secPerKm else secPerKm * 1.609344).roundToInt()
+                    String.format(Locale.US, "%d:%02d", total / 60, total % 60)
+                },
+                yValueFormatter = { fmt.pace(it) },
+            )
         }
     }
 }

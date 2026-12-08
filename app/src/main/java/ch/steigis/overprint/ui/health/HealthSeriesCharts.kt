@@ -86,6 +86,7 @@ internal fun DaySeriesCharts(
                 },
                 referenceColor = Color(0xFF24357A),
                 yFormatter = series.yTick,
+                valueFormatter = series.valueText,
             )
             if (series == HealthSeries.HEART_RATE && day.restingHr != null) {
                 Row(
@@ -192,6 +193,23 @@ private val HealthSeries.yTick: (Double) -> String
         when (this) {
             HealthSeries.RESPIRATION -> String.format(Locale.US, "%.0f", value)
             else -> String.format(Locale.US, "%.0f", value)
+        }
+    }
+
+/** A read sample with its unit, as the full screen chart shows it. */
+private val HealthSeries.valueText: (Double) -> String
+    get() = { value ->
+        val v = value.roundToInt()
+        when (this) {
+            HealthSeries.HEART_RATE -> "$v bpm"
+            HealthSeries.STEPS -> "$v steps"
+            HealthSeries.FLOORS -> if (v == 1) "1 floor" else "$v floors"
+            HealthSeries.SPO2 -> "$v%"
+            HealthSeries.RESPIRATION -> String.format(Locale.US, "%.1f br/min", value)
+            HealthSeries.HRV -> formatHrv(value)
+            HealthSeries.STRESS -> "stress $v"
+            HealthSeries.BODY_BATTERY -> "body battery $v"
+            HealthSeries.SLEEP -> "$v"
         }
     }
 

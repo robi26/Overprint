@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,7 +90,7 @@ fun ActivityDetailScreen(
             if (detail.splits.isNotEmpty()) add(DetailTab.SPLITS)
         }
     }
-    var tab by remember(detail.activity.id) { mutableStateOf(DetailTab.OVERVIEW) }
+    var tab by rememberSaveable(detail.activity.id) { mutableStateOf(DetailTab.OVERVIEW) }
     val selectedTab = if (tab in tabs) tab else DetailTab.OVERVIEW
 
     Column(Modifier.fillMaxSize()) {
