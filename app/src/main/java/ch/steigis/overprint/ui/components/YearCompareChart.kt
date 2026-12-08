@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -27,6 +28,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.times
 import ch.steigis.overprint.domain.stats.YearDistanceSeries
+import java.util.Locale
+import kotlin.math.roundToInt
 
 private val yearPalette = listOf(
     Color(0xFF2E6BFF),
@@ -62,6 +65,7 @@ fun YearCompareChart(
     val maxV = remember(series) { niceMax(series.maxOfOrNull { it.totalKm } ?: 1.0) }
     val yTicks = remember(maxV) { (0..4).map { maxV * it / 4.0 } }
     val xMax = 365f
+    val cursor = colors.onSurface
     val lineColors = remember(series) {
         series.mapIndexed { i, s ->
             when {
@@ -72,20 +76,33 @@ fun YearCompareChart(
         }
     }
 
-    Column(modifier.fillMaxWidth()) {
-        if (series.isEmpty()) {
-            ChartEmpty()
-            return@Column
-        }
-        Row(Modifier.fillMaxWidth().height(200.dp)) {
+    if (series.isEmpty()) {
+        ChartEmpty()
+        return
+    }
+    val mode = rememberChartMode()
+    val viewport = rememberChartViewport(series, minSpan = 14f / xMax)
+    val selectedDay = viewport.selection?.let { (it.x * xMax).roundToInt().coerceIn(1, xMax.toInt()) }
+    val readout = selectedDay?.let { day ->
+        ChartReadout(
+            dayOfYearLabel(day),
+            series.mapIndexedNotNull { index, s ->
+                val km = s.kmOn(day) ?: return@mapIndexedNotNull null
+                ReadoutEntry(lineColors[index], "${s.year} ${String.format(Locale.US, "%.1f", km)}")
+            }.reversed(),
+        )
+    }
+
+    ChartFrame(mode, viewport, readout, cardHeight = 200.dp, modifier = modifier) { plot ->
+        Row(plot.fillMaxWidth()) {
             AxisLabels(yTicks.reversed().map { formatTick(it) })
-            Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds().chartGestures(viewport, mode)) {
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                 yTicks.forEach { v ->
                     val y = size.height * (1f - (v / maxV).toFloat())
                     drawLine(grid, Offset(0f, y), Offset(size.width, y), 1.dp.toPx(), pathEffect = dash)
                 }
-                fun xPos(day: Int) = (day / xMax).coerceIn(0f, 1f) * size.width
+                fun xPos(day: Int) = viewport.xOf((day / xMax).toDouble(), size.width)
                 fun yPos(km: Double) = (size.height * (1f - (km / maxV).toFloat())).coerceIn(0f, size.height)
 
                 series.forEach { s ->
@@ -121,9 +138,24 @@ fun YearCompareChart(
                         style = Stroke(width = stroke, cap = StrokeCap.Round),
                     )
                 }
+                selectedDay?.let { day ->
+                    val x = xPos(day)
+                    drawLine(cursor.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+                    series.forEachIndexed { index, s ->
+                        val km = s.kmOn(day) ?: return@forEachIndexed
+                        drawCircle(cursor, 5.dp.toPx(), Offset(x, yPos(km)))
+                        drawCircle(lineColors[index], 3.dp.toPx(), Offset(x, yPos(km)))
+                    }
+                }
             }
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(16.dp)) {
+        if (mode.fullScreen) {
+            val first = viewport.start * xMax
+            val last = viewport.end * xMax
+            PositionedXLabels(
+                (0..4).map { i -> (i / 4f) to dayOfYearLabel((first + (last - first) * i / 4f).roundToInt().coerceIn(1, xMax.toInt())) },
+            )
+        } else BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 40.dp, top = 6.dp).height(16.dp)) {
             monthTicks.forEach { (day, label) ->
                 val x = maxWidth * (day / xMax).coerceIn(0f, 1f)
                 Text(
@@ -173,3 +205,14 @@ fun YearCompareChart(
         }
     }
 }
+
+/** Cumulative km on [day] of the year, or null when the year's data ends before it. */
+private fun YearDistanceSeries.kmOn(day: Int): Double? {
+    if (points.isEmpty() || day > points.last().first) return null
+    return points.lastOrNull { it.first <= day }?.second ?: 0.0
+}
+
+/** "12 Mar" for a day of the year, counted in a year without 29 February like the chart's axis. */
+private fun dayOfYearLabel(day: Int): String =
+    java.time.LocalDate.ofYearDay(2025, day.coerceIn(1, 365))
+        .format(java.time.format.DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()))

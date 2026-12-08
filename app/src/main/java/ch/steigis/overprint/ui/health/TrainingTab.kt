@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -152,7 +153,7 @@ private val RaceDistances = listOf(
  */
 @Composable
 internal fun TrainingTab(training: List<DailyTraining>, days: List<DailyHealth>, fmt: Formatters) {
-    var range by remember { mutableStateOf(HealthRange.MONTH) }
+    var range by rememberSaveable { mutableStateOf(HealthRange.MONTH) }
     val window = remember(training, range) { training.inRange(range) { it.date } }
     Column(
         Modifier
