@@ -270,13 +270,14 @@ interface ActivityDeviceDao {
 const val DATABASE_NAME = "connectstats.db"
 
 /** Room schema version. Bump it together with a new migration. */
-const val DATABASE_VERSION = 13
+const val DATABASE_VERSION = 14
 
 @Database(
     entities = [
         ActivityEntity::class, TrackPointEntity::class, LapEntity::class,
         DailyHealthEntity::class, HealthSampleEntity::class, HealthReloadEntity::class,
         SplitEntity::class, ActivityDeviceEntity::class, DailyTrainingEntity::class,
+        HealthDayStatusEntity::class,
     ],
     version = DATABASE_VERSION,
     exportSchema = false,
@@ -291,6 +292,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun training(): DailyTrainingDao
     abstract fun healthSamples(): HealthSampleDao
     abstract fun healthReloads(): HealthReloadDao
+    abstract fun healthStatus(): HealthDayStatusDao
 
     @Transaction
     suspend fun replaceDetail(
@@ -493,5 +495,15 @@ val MIGRATION_12_13 = object : Migration(12, 13) {
                 "`dayFetched` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL, PRIMARY KEY(`date`))",
         )
         db.execSQL("ALTER TABLE daily_health ADD COLUMN intensityMinutesGoal REAL")
+    }
+}
+
+val MIGRATION_13_14 = object : Migration(13, 14) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `health_day_status` (`date` TEXT NOT NULL, " +
+                "`dataEndLocal` INTEGER, `summaryFetchedAtMillis` INTEGER, " +
+                "`seriesFetchedAtMillis` INTEGER, `lastUploadMillis` INTEGER, PRIMARY KEY(`date`))",
+        )
     }
 }

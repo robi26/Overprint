@@ -52,6 +52,7 @@ import ch.steigis.overprint.domain.format.Formatters
 import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
+import ch.steigis.overprint.domain.model.HealthDayStatus
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
 import ch.steigis.overprint.domain.stats.TrendPoint
@@ -182,6 +183,8 @@ fun HealthScreen(
     onReloadCharts: (String) -> Unit,
     onCheckCharts: (String) -> Unit,
     onCancelSync: () -> Unit,
+    dayStatus: Map<String, HealthDayStatus> = emptyMap(),
+    onRefreshDay: (String) -> Unit = {},
 ) {
     var tab by rememberSaveable { mutableStateOf(HealthTab.DAY) }
     Column(Modifier.fillMaxSize()) {
@@ -200,6 +203,7 @@ fun HealthScreen(
                 days, samples, samplesDate, seriesLoading, summaryLoading, garminSync.running, healthDate,
                 reloads, reloadPending, reloadStatus, canReload, fmt,
                 onLoadSamples, onHealthDate, onReloadCharts, onCheckCharts,
+                dayStatus, onRefreshDay,
             )
             HealthTab.STATS -> HealthStatsTab(days, fmt)
             HealthTab.TRAINING -> TrainingTab(training, days, fmt)
@@ -225,6 +229,8 @@ private fun HealthDayTab(
     onHealthDate: (String?) -> Unit,
     onReloadCharts: (String) -> Unit,
     onCheckCharts: (String) -> Unit,
+    dayStatus: Map<String, HealthDayStatus>,
+    onRefreshDay: (String) -> Unit,
 ) {
     val selectedDate = healthDate
     LaunchedEffect(days, selectedDate) {
@@ -306,6 +312,13 @@ private fun HealthDayTab(
                 )
             }
             if (day != null) {
+                HealthDayStatusRow(
+                    date = selectedDate,
+                    status = dayStatus[selectedDate],
+                    refreshEnabled = canReload && !syncRunning && reloadPending == null,
+                    signedIn = canReload,
+                    onRefresh = onRefreshDay,
+                )
                 DayHealthCard(day, fmt, restingWeek = restingHrWeekAverage(days, day.date))
                 DaySleepCard(day)
             } else {

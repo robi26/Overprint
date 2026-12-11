@@ -39,6 +39,7 @@ import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.DailyTraining
 import ch.steigis.overprint.domain.model.HealthChartReload
+import ch.steigis.overprint.domain.model.HealthDayStatus
 import ch.steigis.overprint.domain.model.HealthReloadState
 import ch.steigis.overprint.domain.model.HealthSample
 import ch.steigis.overprint.domain.model.GpsTrack
@@ -72,6 +73,8 @@ data class UiState(
     val healthSummaryDate: String? = null,
     val healthDate: String? = null,
     val healthReloads: Map<String, HealthChartReload> = emptyMap(),
+    /** How complete each stored health day is, by date. */
+    val healthDayStatus: Map<String, HealthDayStatus> = emptyMap(),
     val healthReloadPending: String? = null,
     val healthReloadStatus: String? = null,
     val actionError: ActionError? = null,
@@ -140,6 +143,12 @@ class AppViewModel(
         viewModelScope.launch {
             repo.healthReloads.collect { reloads ->
                 _state.update { it.copy(healthReloads = reloads.associateBy { row -> row.date }) }
+            }
+        }
+        viewModelScope.launch {
+            runCatching { repo.ensureHealthDayStatus() }
+            repo.healthDayStatus.collect { statuses ->
+                _state.update { it.copy(healthDayStatus = statuses.associateBy { row -> row.date }) }
             }
         }
     }
@@ -373,6 +382,20 @@ class AppViewModel(
         val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
         if (launch?.component != null) app.startActivity(Intent.makeRestartActivityTask(launch.component))
         Runtime.getRuntime().exit(0)
+    }
+
+    /** Fetches one Health day again from Garmin and replaces its totals, curves and training. */
+    fun refreshHealthDay(date: String) {
+        runGarminAction("Refresh failed", "Refreshing ${date}…", "Refresh cancelled") {
+            repo.refreshHealthDay(date) { update -> _state.update { it.copy(garminSync = update) } }
+            val samples = withContext(Dispatchers.IO) { repo.healthSamples(date) }
+            _state.update { st ->
+                st.copy(
+                    healthSamples = if (st.healthSamplesDate == date) samples else st.healthSamples,
+                    status = "Refreshed health for $date",
+                )
+            }
+        }
     }
 
     fun dismissActionError() {
