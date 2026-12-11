@@ -2,7 +2,9 @@ package ch.steigis.overprint
 
 import android.app.Application
 import androidx.room.Room
+import ch.steigis.overprint.data.backup.BackupManager
 import ch.steigis.overprint.data.local.AppDatabase
+import ch.steigis.overprint.data.local.DATABASE_NAME
 import ch.steigis.overprint.data.local.MIGRATION_1_2
 import ch.steigis.overprint.data.local.MIGRATION_2_3
 import ch.steigis.overprint.data.local.MIGRATION_3_4
@@ -25,11 +27,15 @@ class OverprintApp : Application() {
         private set
     lateinit var repository: ActivityRepository
         private set
+    lateinit var backups: BackupManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
         instance = this
-        database = Room.databaseBuilder(this, AppDatabase::class.java, "connectstats.db")
+        // A restore confirmed before the last restart: put its database in place before Room opens it.
+        BackupManager.applyPendingRestore(this)
+        database = Room.databaseBuilder(this, AppDatabase::class.java, DATABASE_NAME)
             .addMigrations(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6,
                 MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
@@ -39,6 +45,7 @@ class OverprintApp : Application() {
             .build()
         settings = SettingsStore(this)
         repository = ActivityRepository(database, settings)
+        backups = BackupManager(this, database, settings)
     }
 
     companion object {

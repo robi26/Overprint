@@ -59,6 +59,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import ch.steigis.overprint.data.backup.BackupFormat
+import ch.steigis.overprint.data.backup.StagedBackup
 import ch.steigis.overprint.domain.model.DataSource
 import ch.steigis.overprint.domain.model.MapMetric
 import ch.steigis.overprint.domain.model.defaultMapMetric
@@ -143,6 +145,12 @@ private fun OverprintNav(
         val id = fitExportId
         fitExportId = null
         if (uri != null && id != null) viewModel.exportFit(id, uri)
+    }
+    val backupSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(BackupFormat.MIME_TYPE)) { uri ->
+        if (uri != null) viewModel.exportBackup(uri)
+    }
+    val backupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.stageRestore(uri)
     }
     KeepAwakeWhileSyncing(state.garminSync.running)
 
@@ -308,6 +316,19 @@ private fun OverprintNav(
                 },
             )
         }
+        state.backup.staged?.let { staged ->
+            AlertDialog(
+                onDismissRequest = viewModel::cancelRestore,
+                title = { Text("Replace all data?") },
+                text = { Text(restoreSummary(staged)) },
+                confirmButton = {
+                    TextButton(onClick = viewModel::confirmRestore) { Text("Replace and restart") }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::cancelRestore) { Text("Cancel") }
+                },
+            )
+        }
         if (confirmDelete) {
             AlertDialog(
                 onDismissRequest = { confirmDelete = false },
@@ -434,6 +455,9 @@ private fun OverprintNav(
                     onFtp = viewModel::setFtp,
                     deletedActivities = state.deletedActivities,
                     onRestore = viewModel::restoreDeleted,
+                    backup = state.backup,
+                    onExportBackup = { backupSaver.launch(BackupFormat.fileName(LocalDate.now())) },
+                    onRestoreBackup = { backupPicker.launch(BackupFormat.OPEN_MIME_TYPES) },
                 )
             }
             composable("detail") {
@@ -493,4 +517,16 @@ private fun fitFileName(activity: ch.steigis.overprint.domain.model.Activity): S
         .toLocalDate()
     val name = activity.name.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().ifEmpty { "Activity" }
     return "$name $date.fit"
+}
+
+/** What a restore brings in and what it replaces, for the confirm dialog. */
+private fun restoreSummary(staged: StagedBackup): String {
+    val made = runCatching {
+        java.time.Instant.parse(staged.manifest.createdAt)
+            .atZone(java.time.ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT))
+    }.getOrDefault(staged.manifest.createdAt)
+    return "The backup from $made has ${staged.contents.summary()}.\n\n" +
+        "Everything Overprint has on this phone now is replaced. Your Garmin login stays. " +
+        "Overprint restarts to load the backup."
 }

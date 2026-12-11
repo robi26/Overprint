@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import ch.steigis.overprint.BackupState
 import ch.steigis.overprint.data.prefs.AppSettings
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
 import ch.steigis.overprint.domain.model.Activity
@@ -64,6 +65,9 @@ fun SettingsScreen(
     onFtp: (String) -> Unit,
     deletedActivities: List<Activity> = emptyList(),
     onRestore: (String) -> Unit = {},
+    backup: BackupState = BackupState(),
+    onExportBackup: () -> Unit = {},
+    onRestoreBackup: () -> Unit = {},
 ) {
     var username by remember { mutableStateOf(settings.garminUsername) }
     var password by remember { mutableStateOf(settings.garminPassword) }
@@ -199,6 +203,26 @@ fun SettingsScreen(
             }
         }
         Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Text("Import FIT / GPX / TCX") }
+
+        Text("Backup", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Save all activities, health data and settings to one file, or restore them from one. " +
+                "Your Garmin login is not included and stays as it is on a restore.",
+        )
+        val backupIdle = !backup.running && !garminSync.running
+        Button(onClick = onExportBackup, enabled = backupIdle, modifier = Modifier.fillMaxWidth()) {
+            Text("Export backup")
+        }
+        OutlinedButton(onClick = onRestoreBackup, enabled = backupIdle, modifier = Modifier.fillMaxWidth()) {
+            Text("Restore from backup")
+        }
+        if (backup.running) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (backup.message.isNotBlank()) {
+            Text(
+                backup.message,
+                color = if (backup.running) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+            )
+        }
 
         if (deletedActivities.isNotEmpty()) {
             Text("Deleted activities", style = MaterialTheme.typography.titleMedium)
