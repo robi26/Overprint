@@ -33,8 +33,8 @@ class OverprintApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        // A restore confirmed before the last restart: put its database in place before Room opens it.
-        BackupManager.applyPendingRestore(this)
+        // Clears stale backup files and puts a confirmed restore in place, before Room opens the database.
+        BackupManager.onAppStart(this)
         database = Room.databaseBuilder(this, AppDatabase::class.java, DATABASE_NAME)
             .addMigrations(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6,

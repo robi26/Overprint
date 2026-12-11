@@ -280,6 +280,9 @@ class AppViewModel(
         viewModelScope.launch {
             val app = OverprintApp.instance
             try {
+                // claimBackupSlot replaced the state, so a restore staged before is gone from the
+                // screen: drop its file too rather than leave a copy of a database behind.
+                backups.discard()
                 val manifest = withContext(Dispatchers.IO) {
                     app.contentResolver.openOutputStream(target)?.use { backups.export(it) }
                         ?: throw BackupException("Could not open the chosen file.")
@@ -362,7 +365,7 @@ class AppViewModel(
     }
 
     /**
-     * Starts the app again in a fresh process, where [BackupManager.applyPendingRestore] puts the
+     * Starts the app again in a fresh process, where [BackupManager.onAppStart] puts the
      * restored database in place. If the relaunch fails, the restore still happens on the next start.
      */
     private fun restartApp() {

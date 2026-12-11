@@ -32,7 +32,7 @@ data class StagedBackup(
  * Writes and restores backups (see [BackupFormat]).
  *
  * A restore never swaps the database under the running app: [commit] parks the file in
- * [pendingFile], the app restarts, and [applyPendingRestore] moves it into place before Room
+ * [pendingFile], the app restarts, and [onAppStart] moves it into place before Room
  * opens anything. Every working file lives in noBackupFilesDir, so Android backup skips them.
  */
 class BackupManager(
@@ -198,11 +198,16 @@ class BackupManager(
         private fun pendingFile(context: Context) = File(context.noBackupFilesDir, PENDING_FILE)
 
         /**
-         * Moves a committed restore into place. Call it before Room opens the database.
-         * If the process dies part way, the pending file is still there and the next start
-         * finishes the job.
+         * Call from Application.onCreate, before Room opens the database.
+         *
+         * Drops what an earlier process left behind: a staged backup nobody confirmed (no screen
+         * can reach it after a restart) and the snapshot of an export that was cut off. Both can be
+         * as large as the database. Then moves a committed restore into place; if the process dies
+         * part way, the pending file is still there and the next start finishes the job.
          */
-        fun applyPendingRestore(context: Context): Boolean {
+        fun onAppStart(context: Context): Boolean {
+            stagingDir(context).deleteRecursively()
+            File(context.noBackupFilesDir, EXPORT_DIR).deleteRecursively()
             val pending = pendingFile(context)
             if (!pending.isFile) return false
             val db = context.getDatabasePath(DATABASE_NAME)
