@@ -1,5 +1,6 @@
 package ch.steigis.overprint
 
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.widget.Toast
@@ -21,6 +22,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import ch.steigis.overprint.data.backup.BackupException
+import ch.steigis.overprint.data.backup.BackupManager
+import ch.steigis.overprint.data.backup.StagedBackup
 import ch.steigis.overprint.data.prefs.AppSettings
 import ch.steigis.overprint.data.prefs.SettingsStore
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
@@ -71,6 +75,14 @@ data class UiState(
     val healthReloadPending: String? = null,
     val healthReloadStatus: String? = null,
     val actionError: ActionError? = null,
+    val backup: BackupState = BackupState(),
+)
+
+/** Backup export and restore. [staged] is a checked backup waiting for the person to confirm. */
+data class BackupState(
+    val running: Boolean = false,
+    val message: String = "",
+    val staged: StagedBackup? = null,
 )
 
 /** A failed action on the open activity, shown as a dialog. */
@@ -79,6 +91,7 @@ data class ActionError(val title: String, val message: String)
 class AppViewModel(
     private val repo: ActivityRepository,
     private val settingsStore: SettingsStore,
+    private val backups: BackupManager,
     private val syncWakeLock: SyncWakeLock = SyncWakeLock(OverprintApp.instance),
 ) : ViewModel() {
 
@@ -256,6 +269,110 @@ class AppViewModel(
                 }
             }
         }
+    }
+
+    /** Writes a backup of all data and settings to [target], a file the person just created. */
+    fun exportBackup(target: Uri) {
+        if (!claimBackupSlot("Writing backup…")) {
+            runCatching { DocumentsContract.deleteDocument(OverprintApp.instance.contentResolver, target) }
+            return
+        }
+        viewModelScope.launch {
+            val app = OverprintApp.instance
+            try {
+                // claimBackupSlot replaced the state, so a restore staged before is gone from the
+                // screen: drop its file too rather than leave a copy of a database behind.
+                backups.discard()
+                val manifest = withContext(Dispatchers.IO) {
+                    app.contentResolver.openOutputStream(target)?.use { backups.export(it) }
+                        ?: throw BackupException("Could not open the chosen file.")
+                }
+                _state.update {
+                    it.copy(backup = BackupState(message = "Backup saved: ${manifest.contents.summary()}."))
+                }
+            } catch (e: Exception) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { DocumentsContract.deleteDocument(app.contentResolver, target) }
+                }
+                failBackup("Backup failed", e)
+                if (e is CancellationException) throw e
+            }
+        }
+    }
+
+    /** Reads and checks the backup at [source]; on success the screen asks to confirm the restore. */
+    fun stageRestore(source: Uri) {
+        if (!claimBackupSlot("Checking backup…")) return
+        viewModelScope.launch {
+            try {
+                val staged = withContext(Dispatchers.IO) {
+                    OverprintApp.instance.contentResolver.openInputStream(source)?.use { backups.stage(it) }
+                        ?: throw BackupException("Could not open the chosen file.")
+                }
+                _state.update { it.copy(backup = BackupState(staged = staged)) }
+            } catch (e: Exception) {
+                failBackup("Can't restore this backup", e)
+                if (e is CancellationException) throw e
+            }
+        }
+    }
+
+    /** Replaces all data with the staged backup and restarts the app to load it. */
+    fun confirmRestore() {
+        val staged = _state.value.backup.staged ?: return
+        if (_state.value.garminSync.running) {
+            _state.update {
+                it.copy(actionError = ActionError("Can't restore yet", "Wait for the Garmin sync to finish, then try again."))
+            }
+            return
+        }
+        _state.update { it.copy(backup = BackupState(running = true, message = "Restoring…")) }
+        viewModelScope.launch {
+            try {
+                backups.commit(staged)
+                restartApp()
+            } catch (e: Exception) {
+                failBackup("Restore failed", e)
+                if (e is CancellationException) throw e
+            }
+        }
+    }
+
+    fun cancelRestore() {
+        _state.update { it.copy(backup = BackupState()) }
+        viewModelScope.launch { runCatching { backups.discard() } }
+    }
+
+    /** Marks a backup task as running unless a sync or another backup task holds the app. */
+    private fun claimBackupSlot(message: String): Boolean {
+        val current = _state.value
+        if (current.backup.running) return false
+        if (current.garminSync.running) {
+            _state.update {
+                it.copy(actionError = ActionError("Garmin sync is running", "Wait for the sync to finish, then try again."))
+            }
+            return false
+        }
+        _state.update { it.copy(backup = BackupState(running = true, message = message)) }
+        return true
+    }
+
+    private fun failBackup(title: String, error: Exception) {
+        val message = (error as? BackupException)?.message
+            ?: error.message?.let { "Something went wrong: $it" }
+            ?: title
+        _state.update { it.copy(backup = BackupState(), actionError = ActionError(title, message)) }
+    }
+
+    /**
+     * Starts the app again in a fresh process, where [BackupManager.onAppStart] puts the
+     * restored database in place. If the relaunch fails, the restore still happens on the next start.
+     */
+    private fun restartApp() {
+        val app = OverprintApp.instance
+        val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
+        if (launch?.component != null) app.startActivity(Intent.makeRestartActivityTask(launch.component))
+        Runtime.getRuntime().exit(0)
     }
 
     fun dismissActionError() {
@@ -667,7 +784,7 @@ class AppViewModel(
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val app = OverprintApp.instance
-                return AppViewModel(app.repository, app.settings) as T
+                return AppViewModel(app.repository, app.settings, app.backups) as T
             }
         }
 

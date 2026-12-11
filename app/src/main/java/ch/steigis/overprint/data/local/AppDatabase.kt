@@ -266,13 +266,19 @@ interface ActivityDeviceDao {
     suspend fun deleteFor(id: String): Int
 }
 
+/** File name of the Room database under the app's databases folder. */
+const val DATABASE_NAME = "connectstats.db"
+
+/** Room schema version. Bump it together with a new migration. */
+const val DATABASE_VERSION = 13
+
 @Database(
     entities = [
         ActivityEntity::class, TrackPointEntity::class, LapEntity::class,
         DailyHealthEntity::class, HealthSampleEntity::class, HealthReloadEntity::class,
         SplitEntity::class, ActivityDeviceEntity::class, DailyTrainingEntity::class,
     ],
-    version = 13,
+    version = DATABASE_VERSION,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
