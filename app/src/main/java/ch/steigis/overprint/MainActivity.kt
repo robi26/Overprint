@@ -423,6 +423,8 @@ private fun OverprintNav(
                     onReloadCharts = viewModel::reloadHealthCharts,
                     onCheckCharts = viewModel::checkHealthCharts,
                     onCancelSync = viewModel::cancelGarminSync,
+                    dayStatus = state.healthDayStatus,
+                    onRefreshDay = viewModel::refreshHealthDay,
                 )
             }
             composable("heatmap") {

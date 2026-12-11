@@ -30,6 +30,9 @@ interface HealthSampleDao {
     @Query("SELECT COUNT(*) FROM health_samples WHERE date = :date AND metric = :metric")
     suspend fun countFor(date: String, metric: String): Int
 
+    @Query("SELECT MAX(timestampMillis) FROM health_samples WHERE date = :date AND metric = :metric")
+    suspend fun lastTimestamp(date: String, metric: String): Long?
+
     @Query("SELECT DISTINCT metric FROM health_samples WHERE date = :date")
     suspend fun metricsForDate(date: String): List<String>
 

@@ -289,6 +289,8 @@ class GarminClient {
     /**
      * Daily wellness totals for [start]..[end]. Range stats first; optional per-day
      * summaries fill stress, body battery, HR min/max, floors, SpO2, respiration.
+     * [onSummary] hears about every summary asked for, with how far its data reaches
+     * (null when Garmin had none).
      */
     suspend fun pullHealth(
         start: LocalDate,
@@ -296,6 +298,7 @@ class GarminClient {
         includeDailySummaries: Boolean,
         summaryDates: Set<String>? = null,
         onProgress: (String) -> Unit = {},
+        onSummary: (date: String, times: SummaryTimes?) -> Unit = { _, _ -> },
     ): List<DailyHealth> = withContext(Dispatchers.IO) {
         val user = displayName()
         val byDate = linkedMapOf<String, DailyHealth>()
@@ -319,7 +322,9 @@ class GarminClient {
                 val iso = cursor.toString()
                 if (summaryDates == null || iso in summaryDates) {
                     onProgress("Health summary $cursor")
-                    dailySummary(user, cursor)?.let { absorb(listOf(it), overwrite = true) }
+                    val body = dailySummary(user, cursor)
+                    body?.let { parseDailySummary(it) }?.let { absorb(listOf(it), overwrite = true) }
+                    onSummary(iso, body?.let { parseSummaryTimes(it) })
                 }
                 cursor = cursor.plusDays(1)
             }
@@ -572,7 +577,7 @@ class GarminClient {
         return parseSleepStats(getJsonOrNull(url).orEmpty())
     }
 
-    private fun dailySummary(user: String, day: LocalDate): DailyHealth? {
+    private fun dailySummary(user: String, day: LocalDate): String? {
         val url = HttpUrl.Builder()
             .scheme("https").host("connectapi.garmin.com")
             .addPathSegment("usersummary-service").addPathSegment("usersummary").addPathSegment("daily")
@@ -580,7 +585,7 @@ class GarminClient {
             .addQueryParameter("calendarDate", day.toString())
             .build()
             .toString()
-        return getJsonOrNull(url)?.let { parseDailySummary(it) }
+        return getJsonOrNull(url)
     }
 
     private fun connectUrl(vararg segments: String): String {
