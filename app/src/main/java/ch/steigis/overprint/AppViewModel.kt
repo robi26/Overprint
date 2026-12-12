@@ -659,7 +659,36 @@ class AppViewModel(
         }
     }
 
+    /** "Refresh all": fetches every earlier Health day that is not complete again. */
+    fun refreshIncompleteHealthDays() {
+        launchGarmin {
+            runHealthTask("Checking incomplete days…", "Refresh cancelled", "Refresh failed") { report ->
+                repo.refreshIncompleteHealthDays(report)
+            }
+            // The open day may be one of those fetched again.
+            _state.value.healthSamplesDate?.let { date ->
+                val samples = withContext(Dispatchers.IO) { repo.healthSamples(date) }
+                _state.update { st -> if (st.healthSamplesDate == date) st.copy(healthSamples = samples) else st }
+            }
+        }
+    }
+
     private suspend fun runHealthHistorySync() {
+        runHealthTask("Loading older health…", "Loading cancelled", "Health history failed") { report ->
+            repo.syncHealthHistory(report)
+        }
+    }
+
+    /**
+     * Runs a long Health task from Garmin in the sync slot, with its progress in the sync bar, the
+     * CPU kept awake, and a cancel or a failure reported there.
+     */
+    private suspend fun runHealthTask(
+        startMessage: String,
+        cancelledMessage: String,
+        failureMessage: String,
+        block: suspend (report: (GarminSyncProgress) -> Unit) -> Unit,
+    ) {
         if (_state.value.garminSync.running) return
         val settings = _state.value.settings
         if (!settings.hasGarminCredentials) {
@@ -676,22 +705,20 @@ class AppViewModel(
         _state.update {
             it.copy(
                 status = null,
-                garminSync = GarminSyncProgress(running = true, message = "Loading older health…"),
+                garminSync = GarminSyncProgress(running = true, message = startMessage),
             )
         }
         syncWakeLock.acquire()
         try {
             runCatching {
-                repo.syncHealthHistory { update ->
-                    _state.update { it.copy(garminSync = update, status = update.message) }
-                }
+                block { update -> _state.update { it.copy(garminSync = update, status = update.message) } }
             }.onFailure { err ->
                 if (err is CancellationException || !currentCoroutineContext().isActive) {
-                    _state.update { it.copy(garminSync = GarminSyncProgress(message = "Loading cancelled"), status = "Loading cancelled") }
+                    _state.update { it.copy(garminSync = GarminSyncProgress(message = cancelledMessage), status = cancelledMessage) }
                     currentCoroutineContext().ensureActive()
                     throw err
                 }
-                val message = err.message ?: "Health history failed"
+                val message = err.message ?: failureMessage
                 _state.update {
                     it.copy(
                         garminSync = it.garminSync.copy(running = false, error = message),

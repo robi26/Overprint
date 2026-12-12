@@ -81,6 +81,16 @@ internal fun healthDaysToRefresh(
         .toList()
 }
 
+/**
+ * Every stored past day that is not complete, newest first: what "Refresh all" on the Health
+ * screen fetches. Unlike [healthDaysToRefresh] it has no age limit, no cap and no upload check,
+ * because the person asked for it.
+ */
+internal fun incompleteHealthDays(statuses: Collection<HealthDayStatus>, today: LocalDate): List<String> {
+    val todayIso = today.toString()
+    return statuses.filter { it.date < todayIso && !it.complete }.map { it.date }.sortedDescending()
+}
+
 /** Splits [dates] into runs of consecutive days, each at most [maxDays] long, oldest first. */
 internal fun consecutiveRuns(dates: Collection<String>, maxDays: Int = 28): List<Pair<LocalDate, LocalDate>> {
     val sorted = dates.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.distinct().sorted()

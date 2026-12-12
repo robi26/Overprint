@@ -68,6 +68,8 @@ fun SettingsScreen(
     backup: BackupState = BackupState(),
     onExportBackup: () -> Unit = {},
     onRestoreBackup: () -> Unit = {},
+    incompleteHealthDays: Int = 0,
+    onRefreshIncompleteHealth: () -> Unit = {},
 ) {
     var username by remember { mutableStateOf(settings.garminUsername) }
     var password by remember { mutableStateOf(settings.garminPassword) }
@@ -200,6 +202,24 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Forget Garmin credentials")
+            }
+        }
+        if (settings.hasGarminCredentials) {
+            Text("Health days", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when (incompleteHealthDays) {
+                    0 -> "Every earlier health day is complete."
+                    1 -> "1 earlier health day may be incomplete. Refresh fetches it again from Garmin."
+                    else -> "$incompleteHealthDays earlier health days may be incomplete. " +
+                        "Refresh fetches them again from Garmin, newest first."
+                },
+            )
+            OutlinedButton(
+                onClick = onRefreshIncompleteHealth,
+                enabled = incompleteHealthDays > 0 && !garminSync.running && !backup.running,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Refresh incomplete days")
             }
         }
         Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Text("Import FIT / GPX / TCX") }

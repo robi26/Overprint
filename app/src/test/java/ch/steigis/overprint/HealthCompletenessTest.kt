@@ -2,6 +2,7 @@ package ch.steigis.overprint
 
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
 import ch.steigis.overprint.data.remote.garmin.healthDaysToRefresh
+import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.data.remote.garmin.legacyHealthDayStatus
 import ch.steigis.overprint.data.remote.garmin.parseSummaryTimes
 import ch.steigis.overprint.domain.model.HealthDayStatus
@@ -122,6 +123,20 @@ class HealthCompletenessTest {
         val statuses = (1..40).map { HealthDayStatus(today.minusDays(it.toLong()).toString()) }
         val picked = healthDaysToRefresh(statuses, today, null, max = 5)
         assertEquals((1..5).map { today.minusDays(it.toLong()).toString() }, picked)
+    }
+
+    @Test
+    fun refreshAllTakesEveryIncompletePastDayWhateverItsAgeNewestFirst() {
+        val statuses = listOf(
+            incomplete("2026-12-11", 100L), // today: still going on, not "incomplete"
+            incomplete("2026-12-09", 900L), // no new upload: the sync would skip it, Refresh all doesn't
+            complete("2026-12-08"),
+            incomplete("2026-10-01", 100L), // old: the sync leaves it, Refresh all takes it
+            HealthDayStatus("2026-09-15"),
+        ) + (1..30).map { HealthDayStatus(LocalDate.parse("2026-06-01").plusDays(it.toLong()).toString()) }
+        val picked = incompleteHealthDays(statuses, today)
+        assertEquals(listOf("2026-12-09", "2026-10-01", "2026-09-15"), picked.take(3))
+        assertEquals(33, picked.size) // no cap
     }
 
     @Test

@@ -24,6 +24,7 @@ import ch.steigis.overprint.data.remote.garmin.SummaryTimes
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
 import ch.steigis.overprint.data.remote.garmin.healthDaysToRefresh
+import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.data.remote.garmin.legacyHealthDayStatus
 import ch.steigis.overprint.data.remote.garmin.healthDateChunks
 import ch.steigis.overprint.data.remote.garmin.healthHistoryRange
@@ -157,12 +158,82 @@ class ActivityRepository(
         val statuses = db.healthStatus().all().map { it.toModel() }
         val latestUpload = statuses.mapNotNull { it.lastUploadMillis }.maxOrNull()
         val dates = healthDaysToRefresh(statuses, java.time.LocalDate.now(), latestUpload)
-        if (dates.isEmpty()) return
+        refreshHealthDates(client, dates, onRun = { from, to, _ -> onProgress("Completing health $from – $to") }, onProgress = onProgress)
+    }
+
+    /**
+     * Fetches [dates] again and replaces what is stored, newest run first. Each run of consecutive
+     * days is stored as it arrives, so a cancel or a rate limit keeps the runs already done.
+     * [onRun] hears about each run before it starts, with how many days are already done.
+     */
+    private suspend fun refreshHealthDates(
+        client: GarminClient,
+        dates: List<String>,
+        onRun: (from: java.time.LocalDate, to: java.time.LocalDate, done: Int) -> Unit,
+        onProgress: (String) -> Unit,
+    ) {
+        var done = 0
         consecutiveRuns(dates).asReversed().forEach { (from, to) ->
             val refresh = dates.filter { it in from.toString()..to.toString() }.toSet()
-            onProgress("Completing health $from – $to")
+            onRun(from, to, done)
             pullAndStoreHealth(client, from, to, refreshDates = refresh, onProgress = onProgress)
             pullAndStoreTraining(client, from, to, onProgress, refresh = refresh)
+            done += refresh.size
+        }
+    }
+
+    /**
+     * "Refresh all" on the Health screen: fetches every stored past day that is not complete
+     * (see [incompleteHealthDays]) and reports how many still are afterwards — days Garmin
+     * itself never got the end of stay incomplete.
+     */
+    suspend fun refreshIncompleteHealthDays(progress: (GarminSyncProgress) -> Unit = {}) {
+        try {
+            val prefs = settings.settings.first()
+            if (!prefs.hasGarminCredentials) {
+                error("Enter your Garmin Connect email and password in Settings")
+            }
+            ensureHealthDayStatus()
+            val today = java.time.LocalDate.now()
+            val dates = incompleteHealthDays(db.healthStatus().all().map { it.toModel() }, today)
+            if (dates.isEmpty()) {
+                progress(GarminSyncProgress(running = false, message = "Every earlier day is complete"))
+                return
+            }
+            val client = syncClient()
+            authenticate(client, prefs, progress)
+            var done = 0
+            refreshHealthDates(
+                client,
+                dates,
+                onRun = { from, to, finished ->
+                    done = finished
+                    val range = if (from == to) "$from" else "$from – $to"
+                    progress(GarminSyncProgress(running = true, message = "Completing health $range", current = done, total = dates.size))
+                },
+                onProgress = { message ->
+                    progress(GarminSyncProgress(running = true, message = message, current = done, total = dates.size))
+                },
+            )
+            val stillIncomplete = incompleteHealthDays(db.healthStatus().all().map { it.toModel() }, today)
+                .count { it in dates }
+            val fetched = "Fetched ${dates.size} ${if (dates.size == 1) "day" else "days"} again"
+            progress(
+                GarminSyncProgress(
+                    running = false,
+                    message = when {
+                        dates.size == 1 && stillIncomplete == 0 -> "$fetched. It is complete now."
+                        dates.size == 1 -> "$fetched. It is still incomplete: Garmin has no more data for it."
+                        stillIncomplete == 0 -> "$fetched. All of them are complete now."
+                        stillIncomplete == 1 -> "$fetched. 1 is still incomplete: Garmin has no more data for it."
+                        else -> "$fetched. $stillIncomplete are still incomplete: Garmin has no more data for them."
+                    },
+                    current = dates.size,
+                    total = dates.size,
+                ),
+            )
+        } finally {
+            activeSyncClient = null
         }
     }
 
