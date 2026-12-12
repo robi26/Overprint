@@ -91,6 +91,16 @@ class GarminClient {
     private var session = GarminSession("")
     var lastListDiagnostic: String = ""
         private set
+    private var cachedDisplayName: String? = null
+
+    /**
+     * Set for long health tasks: after a 429 the request waits and asks again instead of failing
+     * (see [rateLimitWaitSeconds]). Null, the default, fails at once.
+     */
+    var rateLimitBackoff: RateLimitBackoff? = null
+
+    /** Pause before each day's curve requests, to stay under Garmin's rate limit on long runs. */
+    var dayPauseMillis: Long = 0L
 
     /** Encoded DI OAuth session (access + refresh) stored encrypted so the password can stay unused. */
     val sessionToken: String get() = session.encode()
@@ -105,6 +115,18 @@ class GarminClient {
         htmlClient.dispatcher.cancelAll()
     }
 
+    /** Sleeps [millis] in short slices, so [cancel] ends the wait at once. */
+    private fun pause(millis: Long) {
+        var left = millis
+        while (left > 0) {
+            if (cancelled) throw CancellationException("Garmin sync cancelled")
+            val slice = minOf(left, 200L)
+            Thread.sleep(slice)
+            left -= slice
+        }
+        if (cancelled) throw CancellationException("Garmin sync cancelled")
+    }
+
     private inline fun <T> cancellable(block: () -> T): T {
         if (cancelled) throw CancellationException("Garmin sync cancelled")
         return try {
@@ -117,6 +139,7 @@ class GarminClient {
     /** Reuse a previously issued bearer/refresh pair instead of replaying the password. */
     fun resumeSession(token: String) {
         session = GarminSession.decode(token)
+        cachedDisplayName = null
         listUrlTemplate = null
         fitUrlTemplate = null
     }
@@ -183,6 +206,7 @@ class GarminClient {
         }
         cookieJar.clear()
         session = GarminSession("")
+        cachedDisplayName = null
         getHtml(ssoEmbedUrl())
         val ssoUrl = ssoSignInUrl()
         val signInPage = getHtml(ssoUrl, referer = SSO_EMBED)
@@ -341,38 +365,49 @@ class GarminClient {
         end: LocalDate,
         metricsForDate: (String) -> Set<HealthSeries> = { HealthSeries.entries.toSet() },
         onProgress: (String) -> Unit = {},
+        onRequestFailed: (date: String) -> Unit = {},
     ): List<HealthSample> = withContext(Dispatchers.IO) {
         val user = displayName()
         val samples = mutableListOf<HealthSample>()
         val bodyBatteryDates = mutableSetOf<String>()
+        // Like healthJson, but a request Garmin failed is reported for its days: a curve that
+        // could not be read is not the same as a day without that curve.
+        fun seriesJson(url: String, vararg dates: String): String = try {
+            getJsonOrNull(url).orEmpty()
+        } catch (err: GarminApiException) {
+            if (err.isAuthFailure || err.httpCode == 429) throw err
+            dates.forEach(onRequestFailed)
+            ""
+        }
         var cursor = start
         while (!cursor.isAfter(end)) {
             val date = cursor.toString()
             val wanted = metricsForDate(date)
+            if (wanted.isNotEmpty() && dayPauseMillis > 0) pause(dayPauseMillis)
             if (wanted.isNotEmpty()) onProgress("Health series $cursor")
             if (HealthSeries.HEART_RATE in wanted) {
-                samples += parseHeartRateSeries(healthJson(heartRateUrl(user, date)), date)
+                samples += parseHeartRateSeries(seriesJson(heartRateUrl(user, date), date), date)
             }
             if (HealthSeries.STEPS in wanted) {
-                samples += parseStepsChart(healthJson(stepsChartUrl(user, date)), date)
+                samples += parseStepsChart(seriesJson(stepsChartUrl(user, date), date), date)
             }
             if (HealthSeries.STRESS in wanted) {
-                samples += parseStressSeries(healthJson(stressUrl(date)), date)
+                samples += parseStressSeries(seriesJson(stressUrl(date), date), date)
             }
             if (HealthSeries.SLEEP in wanted) {
-                samples += parseSleepStages(healthJson(sleepSeriesUrl(user, date)), date)
+                samples += parseSleepStages(seriesJson(sleepSeriesUrl(user, date), date), date)
             }
             if (HealthSeries.SPO2 in wanted) {
-                samples += parseSpo2Series(healthJson(spo2Url(date)), date)
+                samples += parseSpo2Series(seriesJson(spo2Url(date), date), date)
             }
             if (HealthSeries.RESPIRATION in wanted) {
-                samples += parseRespirationSeries(healthJson(respirationUrl(date)), date)
+                samples += parseRespirationSeries(seriesJson(respirationUrl(date), date), date)
             }
             if (HealthSeries.FLOORS in wanted) {
-                samples += parseFloorsSeries(healthJson(floorsUrl(date)), date)
+                samples += parseFloorsSeries(seriesJson(floorsUrl(date), date), date)
             }
             if (HealthSeries.HRV in wanted) {
-                samples += parseHrvSeries(healthJson(hrvDayUrl(date)), date)
+                samples += parseHrvSeries(seriesJson(hrvDayUrl(date), date), date)
             }
             if (HealthSeries.BODY_BATTERY in wanted) bodyBatteryDates += date
             cursor = cursor.plusDays(1)
@@ -381,7 +416,8 @@ class GarminClient {
             val bbStart = LocalDate.parse(bodyBatteryDates.min())
             val bbEnd = LocalDate.parse(bodyBatteryDates.max())
             onProgress("Health series body battery $bbStart – $bbEnd")
-            samples += parseBodyBatteryReports(healthJson(bodyBatteryUrl(bbStart, bbEnd)))
+            val reports = seriesJson(bodyBatteryUrl(bbStart, bbEnd), *bodyBatteryDates.toTypedArray())
+            samples += parseBodyBatteryReports(reports)
                 .filter { it.date in bodyBatteryDates }
         }
         samples.associateBy { Triple(it.date, it.metric, it.timestampMillis) }.values.toList()
@@ -541,10 +577,13 @@ class GarminClient {
         ""
     }
 
+    /** Asked for once per client: every health and training pull needs it. */
     private fun displayName(): String {
+        cachedDisplayName?.let { return it }
         val body = getJsonOrNull(connectUrl("userprofile-service", "socialProfile"))
             ?: getJson(connectUrl("userprofile-service", "userprofile"))
-        return parseDisplayName(body) ?: error("Garmin profile did not include a display name.")
+        return (parseDisplayName(body) ?: error("Garmin profile did not include a display name."))
+            .also { cachedDisplayName = it }
     }
 
     private fun wellnessStats(user: String, start: LocalDate, end: LocalDate): List<DailyHealth> {
@@ -596,7 +635,18 @@ class GarminClient {
 
     private fun getJsonOrNull(url: String): String? {
         val req = Request.Builder().url(url).get().jsonHeaders().build()
-        val (code, text) = executeRaw(req)
+        var waits = 0
+        var response = executeRaw(req)
+        while (response.code == 429) {
+            val backoff = rateLimitBackoff ?: break
+            if (waits >= backoff.maxWaits) break
+            waits++
+            val seconds = rateLimitWaitSeconds(response.retryAfter, waits)
+            backoff.onWait(seconds, waits, backoff.maxWaits)
+            pause(seconds * 1000L)
+            response = executeRaw(req)
+        }
+        val (code, text) = response
         if (code == 404 || code == 204 || text.isBlank()) return null
         if (code !in 200..299) {
             throw GarminApiException(code, url, bodyShape(text))
@@ -913,12 +963,14 @@ class GarminClient {
         return this
     }
 
-    private fun executeRaw(req: Request): Pair<Int, String> = cancellable {
+    private data class RawResponse(val code: Int, val text: String, val retryAfter: String?)
+
+    private fun executeRaw(req: Request): RawResponse = cancellable {
         lastRequestedUrl = req.url.toString()
         htmlClient.newCall(req).execute().use { resp ->
             lastRequestedUrl = resp.request.url.toString()
             val text = resp.body?.string().orEmpty()
-            resp.code to text
+            RawResponse(resp.code, text, resp.header("Retry-After"))
         }
     }
 
