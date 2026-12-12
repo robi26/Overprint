@@ -69,6 +69,7 @@ fun SettingsScreen(
     onExportBackup: () -> Unit = {},
     onRestoreBackup: () -> Unit = {},
     incompleteHealthDays: Int = 0,
+    garminCutShortDays: Int = 0,
     onRefreshIncompleteHealth: () -> Unit = {},
 ) {
     var username by remember { mutableStateOf(settings.garminUsername) }
@@ -206,14 +207,7 @@ fun SettingsScreen(
         }
         if (settings.hasGarminCredentials) {
             Text("Health days", style = MaterialTheme.typography.titleMedium)
-            Text(
-                when (incompleteHealthDays) {
-                    0 -> "Every earlier health day is complete."
-                    1 -> "1 earlier health day may be incomplete. Refresh fetches it again from Garmin."
-                    else -> "$incompleteHealthDays earlier health days may be incomplete. " +
-                        "Refresh fetches them again from Garmin, newest first."
-                },
-            )
+            Text(healthDaysSummary(incompleteHealthDays, garminCutShortDays))
             OutlinedButton(
                 onClick = onRefreshIncompleteHealth,
                 enabled = incompleteHealthDays > 0 && !garminSync.running && !backup.running,
@@ -349,4 +343,23 @@ fun GarminSyncStatus(
             }
         }
     }
+}
+
+/**
+ * The Health days section's text: [toFetch] earlier days may be incomplete and are fetched by the
+ * button; [garminCutShort] are incomplete because Garmin itself has no more data for them.
+ */
+internal fun healthDaysSummary(toFetch: Int, garminCutShort: Int): String {
+    if (toFetch == 0 && garminCutShort == 0) return "No earlier health day is incomplete."
+    val fetch = when (toFetch) {
+        0 -> "No earlier health day needs fetching again."
+        1 -> "1 earlier health day may be incomplete. Refresh fetches it again from Garmin."
+        else -> "$toFetch earlier health days may be incomplete. Refresh fetches them again from Garmin, newest first."
+    }
+    val short = when (garminCutShort) {
+        0 -> null
+        1 -> "Garmin has no more data for 1 incomplete day, so it is not fetched again."
+        else -> "Garmin has no more data for $garminCutShort incomplete days, so they are not fetched again."
+    }
+    return listOfNotNull(fetch, short).joinToString(" ")
 }

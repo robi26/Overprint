@@ -21,6 +21,12 @@ data class HealthDayStatus(
     val seriesFetchedAtMillis: Long? = null,
     /** When the watch last uploaded, as Garmin reports it with the current day's summary only. */
     val lastUploadMillis: Long? = null,
+    /**
+     * When the day was last asked for at a time Garmin should have had all of it: after the day
+     * was over and after the watch had uploaded past its end (see `garminDataFinal`). Set or kept
+     * only while Garmin's answer stays the same.
+     */
+    val garminFinalAtMillis: Long? = null,
 ) {
     val garminHadWholeDay: Boolean
         get() {
@@ -33,6 +39,13 @@ data class HealthDayStatus(
             summaryFetchedAtMillis != null &&
             seriesFetchedAtMillis != null &&
             seriesFetchedAtMillis >= summaryFetchedAtMillis
+
+    /**
+     * Garmin itself never got the whole day (the watch was off or not worn, say), and asking again
+     * will not change that: the day is incomplete, but there is nothing left to fetch.
+     */
+    val garminHasNoMoreData: Boolean
+        get() = !garminHadWholeDay && garminFinalAtMillis != null
 
     /** Never checked against Garmin's own end of data: stored before the app tracked it. */
     val unverified: Boolean

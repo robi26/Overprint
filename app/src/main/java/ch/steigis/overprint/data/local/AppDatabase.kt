@@ -270,7 +270,7 @@ interface ActivityDeviceDao {
 const val DATABASE_NAME = "connectstats.db"
 
 /** Room schema version. Bump it together with a new migration. */
-const val DATABASE_VERSION = 14
+const val DATABASE_VERSION = 15
 
 @Database(
     entities = [
@@ -505,5 +505,12 @@ val MIGRATION_13_14 = object : Migration(13, 14) {
                 "`dataEndLocal` INTEGER, `summaryFetchedAtMillis` INTEGER, " +
                 "`seriesFetchedAtMillis` INTEGER, `lastUploadMillis` INTEGER, PRIMARY KEY(`date`))",
         )
+    }
+}
+
+/** When Garmin was asked for a short day at a time it should have had all of it. */
+val MIGRATION_14_15 = object : Migration(14, 15) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `health_day_status` ADD COLUMN `garminFinalAtMillis` INTEGER")
     }
 }

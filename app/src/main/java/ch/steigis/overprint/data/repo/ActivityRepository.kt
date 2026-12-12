@@ -21,10 +21,13 @@ import ch.steigis.overprint.data.remote.garmin.garminReachedKnownHistory
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_LIMIT_HOURS
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_READY_MINUTES
 import ch.steigis.overprint.data.remote.garmin.HEALTH_DAY_PAUSE_MILLIS
+import ch.steigis.overprint.data.remote.garmin.HEALTH_REFRESH_RUN_DAYS
 import ch.steigis.overprint.data.remote.garmin.RateLimitBackoff
 import ch.steigis.overprint.data.remote.garmin.SummaryTimes
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
+import ch.steigis.overprint.data.remote.garmin.garminDataFinal
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
+import ch.steigis.overprint.data.remote.garmin.healthDaysGarminCutShort
 import ch.steigis.overprint.data.remote.garmin.healthDaysToRefresh
 import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.data.remote.garmin.legacyHealthDayStatus
@@ -36,6 +39,7 @@ import ch.steigis.overprint.data.remote.garmin.healthReloadMessage
 import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.remote.garmin.mergeDailyHealth
 import ch.steigis.overprint.data.remote.garmin.mergeDailyTraining
+import ch.steigis.overprint.data.remote.garmin.refreshOutcomeMessage
 import ch.steigis.overprint.data.remote.garmin.trainingRequestsFor
 import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
@@ -109,20 +113,37 @@ class ActivityRepository(
         }
     }
 
-    /** Records that a day's summary was asked for at [at], and how far Garmin's data reached then. */
-    private suspend fun noteSummaryFetched(date: String, times: SummaryTimes?, at: Long) {
+    /**
+     * Records that a day's summary was asked for at [at], how far Garmin's data reached then, and
+     * whether that was all Garmin will have ([garminDataFinal], judged by [latestUploadMillis]).
+     */
+    private suspend fun noteSummaryFetched(date: String, times: SummaryTimes?, at: Long, latestUploadMillis: Long?) {
         if (db.health().byDate(date) == null) return
         val existing = db.healthStatus().byDate(date)?.toModel() ?: HealthDayStatus(date)
         // Garmin's data for a day only ever grows, so an answer without the time keeps the old one.
         val dataEnd = listOfNotNull(existing.dataEndLocal, times?.dataEndLocal).maxOrNull()
+        val grew = dataEnd != existing.dataEndLocal
+        val finalAt = when {
+            // Only a real answer says what Garmin has; a failed one leaves the marker as it was.
+            times != null && garminDataFinal(date, at, latestUploadMillis) -> at
+            grew -> null
+            else -> existing.garminFinalAtMillis
+        }
         db.healthStatus().upsert(
             existing.copy(
                 dataEndLocal = dataEnd,
                 summaryFetchedAtMillis = at,
                 lastUploadMillis = times?.lastUploadMillis ?: existing.lastUploadMillis,
+                garminFinalAtMillis = finalAt,
             ).toEntity(),
         )
     }
+
+    /** The watch's latest known upload: stored, or from today's summary in [batch], whichever is newer. */
+    private suspend fun latestUpload(batch: Map<String, SummaryTimes?>): Long? = listOfNotNull(
+        db.healthStatus().latestUpload(),
+        batch.values.mapNotNull { it?.lastUploadMillis }.maxOrNull(),
+    ).maxOrNull()
 
     /** Records that all of a day's curves were fetched at [at], none of them failing. */
     private suspend fun noteSeriesFetched(date: String, at: Long) {
@@ -185,7 +206,7 @@ class ActivityRepository(
         client.dayPauseMillis = HEALTH_DAY_PAUSE_MILLIS
         try {
             var done = 0
-            consecutiveRuns(dates).asReversed().forEach { (from, to) ->
+            consecutiveRuns(dates, HEALTH_REFRESH_RUN_DAYS).asReversed().forEach { (from, to) ->
                 val refresh = dates.filter { it in from.toString()..to.toString() }.toSet()
                 onRun(from, to, done)
                 pullAndStoreHealth(client, from, to, refreshDates = refresh, onProgress = onProgress)
@@ -199,9 +220,9 @@ class ActivityRepository(
     }
 
     /**
-     * "Refresh all" on the Health screen: fetches every stored past day that is not complete
-     * (see [incompleteHealthDays]) and reports how many still are afterwards — days Garmin
-     * itself never got the end of stay incomplete.
+     * Settings → Refresh incomplete days: fetches every stored past day that is not complete and
+     * that Garmin may have more of (see [incompleteHealthDays]), then says how it went (see
+     * [refreshOutcomeMessage]). Days Garmin turns out to have no more data for drop off the list.
      */
     suspend fun refreshIncompleteHealthDays(progress: (GarminSyncProgress) -> Unit = {}) {
         try {
@@ -213,7 +234,7 @@ class ActivityRepository(
             val today = java.time.LocalDate.now()
             val dates = incompleteHealthDays(db.healthStatus().all().map { it.toModel() }, today)
             if (dates.isEmpty()) {
-                progress(GarminSyncProgress(running = false, message = "Every earlier day is complete"))
+                progress(GarminSyncProgress(running = false, message = "No earlier health day needs fetching again"))
                 return
             }
             val client = syncClient()
@@ -240,19 +261,13 @@ class ActivityRepository(
                     err,
                 )
             }
-            val stillIncomplete = incompleteHealthDays(db.healthStatus().all().map { it.toModel() }, today)
-                .count { it in dates }
-            val fetched = "Fetched ${dates.size} ${if (dates.size == 1) "day" else "days"} again"
+            val after = db.healthStatus().all().map { it.toModel() }
+            val noMoreData = healthDaysGarminCutShort(after, today).count { it in dates }
+            val notInFull = incompleteHealthDays(after, today).count { it in dates }
             progress(
                 GarminSyncProgress(
                     running = false,
-                    message = when {
-                        dates.size == 1 && stillIncomplete == 0 -> "$fetched. It is complete now."
-                        dates.size == 1 -> "$fetched. It is still incomplete: Garmin has no more data for it."
-                        stillIncomplete == 0 -> "$fetched. All of them are complete now."
-                        stillIncomplete == 1 -> "$fetched. 1 is still incomplete: Garmin has no more data for it."
-                        else -> "$fetched. $stillIncomplete are still incomplete: Garmin has no more data for them."
-                    },
+                    message = refreshOutcomeMessage(dates.size, noMoreData = noMoreData, notInFull = notInFull),
                     current = dates.size,
                     total = dates.size,
                 ),
@@ -400,7 +415,8 @@ class ActivityRepository(
             val merged = if (existing == null) incoming else mergeDailyHealth(existing, incoming, overwrite = true)
             db.health().upsert(merged.copy(updatedAtMillis = now).toEntity())
         }
-        times.forEach { (d, t) -> noteSummaryFetched(d, t, fetchedAt) }
+        val latestUpload = latestUpload(times)
+        times.forEach { (d, t) -> noteSummaryFetched(d, t, fetchedAt, latestUpload) }
         return db.health().byDate(date)?.toModel()
     }
 
@@ -727,7 +743,8 @@ class ActivityRepository(
             val merged = if (existing == null) incoming else mergeDailyHealth(existing, incoming, overwrite)
             db.health().upsert(merged.copy(updatedAtMillis = now).toEntity())
         }
-        summaryTimes.forEach { (date, times) -> noteSummaryFetched(date, times, summaryFetchedAt) }
+        val latestUpload = latestUpload(summaryTimes)
+        summaryTimes.forEach { (date, times) -> noteSummaryFetched(date, times, summaryFetchedAt, latestUpload) }
         val storedMetrics = db.healthSamples().presentMetrics(start.toString(), end.toString())
             .groupBy({ it.date }, { it.metric })
             .mapValues { (_, names) ->

@@ -659,10 +659,14 @@ class AppViewModel(
         }
     }
 
-    /** "Refresh all": fetches every earlier Health day that is not complete again. */
+    /** Settings → Refresh incomplete days: fetches every earlier Health day that may have more at Garmin. */
     fun refreshIncompleteHealthDays() {
         launchGarmin {
-            runHealthTask("Checking incomplete days…", "Refresh cancelled", "Refresh failed") { report ->
+            runHealthTask(
+                failureMessage = "Refresh failed",
+                startMessage = "Checking incomplete days…",
+                cancelledMessage = "Refresh cancelled",
+            ) { report ->
                 repo.refreshIncompleteHealthDays(report)
             }
             // The open day may be one of those fetched again.
@@ -674,19 +678,24 @@ class AppViewModel(
     }
 
     private suspend fun runHealthHistorySync() {
-        runHealthTask("Loading older health…", "Loading cancelled", "Health history failed") { report ->
+        runHealthTask(
+            failureMessage = "Health history failed",
+            startMessage = "Loading older health…",
+            cancelledMessage = "Loading cancelled",
+        ) { report ->
             repo.syncHealthHistory(report)
         }
     }
 
     /**
      * Runs a long Health task from Garmin in the sync slot, with its progress in the sync bar, the
-     * CPU kept awake, and a cancel or a failure reported there.
+     * CPU kept awake, and a cancel or a failure reported there. The messages come in the same
+     * order as [runGarminAction]'s: failure, start, cancelled.
      */
     private suspend fun runHealthTask(
+        failureMessage: String,
         startMessage: String,
         cancelledMessage: String,
-        failureMessage: String,
         block: suspend (report: (GarminSyncProgress) -> Unit) -> Unit,
     ) {
         if (_state.value.garminSync.running) return

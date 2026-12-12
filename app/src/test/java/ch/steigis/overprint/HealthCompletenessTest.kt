@@ -1,13 +1,18 @@
 package ch.steigis.overprint
 
+import ch.steigis.overprint.data.remote.garmin.HEALTH_REFRESH_RUN_DAYS
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
+import ch.steigis.overprint.data.remote.garmin.garminDataFinal
+import ch.steigis.overprint.data.remote.garmin.healthDaysGarminCutShort
 import ch.steigis.overprint.data.remote.garmin.healthDaysToRefresh
 import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.data.remote.garmin.legacyHealthDayStatus
 import ch.steigis.overprint.data.remote.garmin.parseSummaryTimes
+import ch.steigis.overprint.data.remote.garmin.refreshOutcomeMessage
 import ch.steigis.overprint.domain.model.HealthDayStatus
 import ch.steigis.overprint.ui.health.DayCompleteness
 import ch.steigis.overprint.ui.health.dayStatusText
+import ch.steigis.overprint.ui.settings.healthDaysSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -169,5 +174,92 @@ class HealthCompletenessTest {
         val done = dayStatusText("2026-12-08", complete("2026-12-08").copy(summaryFetchedAtMillis = at("2026-12-09T07:12"), seriesFetchedAtMillis = at("2026-12-09T07:13")), today, zone)
         assertEquals(DayCompleteness.COMPLETE, done.kind)
         assertEquals("Loaded 9 Dec, 07:12.", done.detail)
+    }
+
+    @Test
+    fun garminDataIsFinalOnceTheWatchUploadedAfterTheDayOrAWeekPassed() {
+        val date = "2026-12-08"
+        // Asked while the day was going on: never final.
+        assertFalse(garminDataFinal(date, at("2026-12-08T20:00"), at("2026-12-08T19:00"), zone))
+        // Asked the next morning, but the watch last uploaded before midnight: it may still bring more.
+        assertFalse(garminDataFinal(date, at("2026-12-09T08:00"), at("2026-12-08T22:00"), zone))
+        // Asked after an upload that came after the day: Garmin has all the watch will send.
+        assertTrue(garminDataFinal(date, at("2026-12-09T08:00"), at("2026-12-09T07:30"), zone))
+        // No upload known: final only once the day is a week old.
+        assertFalse(garminDataFinal(date, at("2026-12-12T08:00"), null, zone))
+        assertTrue(garminDataFinal(date, at("2026-12-16T00:00"), null, zone))
+    }
+
+    @Test
+    fun daysGarminCutShortAreCountedApartAndNotFetchedAgain() {
+        val short = incomplete("2026-10-20", at("2026-12-10T09:00")).copy(garminFinalAtMillis = at("2026-12-10T09:00"))
+        // A marker on a day that later reached midnight means nothing: the day is complete.
+        val healed = complete("2026-10-21").copy(garminFinalAtMillis = 5L)
+        // Incomplete but not known to be final: still worth asking again.
+        val open = incomplete("2026-10-22", at("2026-10-22T18:00"))
+        val statuses = listOf(short, healed, open)
+        assertTrue(short.garminHasNoMoreData)
+        assertFalse(healed.garminHasNoMoreData)
+        assertEquals(listOf("2026-10-22"), incompleteHealthDays(statuses, today))
+        assertEquals(listOf("2026-10-20"), healthDaysGarminCutShort(statuses, today))
+
+        val text = dayStatusText("2026-10-20", short, today, zone)
+        assertEquals(DayCompleteness.GARMIN_CUT_SHORT, text.kind)
+        assertEquals("Garmin's data for this day stops at 15:00, and it has no more.", text.detail)
+        assertNull(text.advice)
+    }
+
+    @Test
+    fun theButtonFetchesInWeekLongRuns() {
+        val days = (0 until 45).map { LocalDate.parse("2026-08-26").plusDays(it.toLong()).toString() }
+        val runs = consecutiveRuns(days, HEALTH_REFRESH_RUN_DAYS)
+        assertEquals(7, runs.size)
+        assertTrue(runs.all { (from, to) -> from.plusDays(6) >= to })
+    }
+
+    @Test
+    fun refreshOutcomeWording() {
+        assertEquals("Fetched 1 day again. It is complete now.", refreshOutcomeMessage(1, 0, 0))
+        assertEquals(
+            "Fetched 1 day again. It is still incomplete: Garmin has no more data for it.",
+            refreshOutcomeMessage(1, 1, 0),
+        )
+        assertEquals(
+            "Fetched 1 day again. It is still incomplete: not all of its data came through. Try again later.",
+            refreshOutcomeMessage(1, 0, 1),
+        )
+        assertEquals("Fetched 12 days again. All of them are complete now.", refreshOutcomeMessage(12, 0, 0))
+        assertEquals(
+            "Fetched 3 days again. 1 is still incomplete because Garmin has no more data for it.",
+            refreshOutcomeMessage(3, 1, 0),
+        )
+        assertEquals(
+            "Fetched 45 days again. 4 are still incomplete because Garmin has no more data for them. " +
+                "1 did not come through in full. Try again later.",
+            refreshOutcomeMessage(45, 4, 1),
+        )
+        assertEquals(
+            "Fetched 5 days again. 2 did not come through in full. Try again later.",
+            refreshOutcomeMessage(5, 0, 2),
+        )
+    }
+
+    @Test
+    fun settingsHealthDaysWording() {
+        assertEquals("No earlier health day is incomplete.", healthDaysSummary(0, 0))
+        assertEquals(
+            "1 earlier health day may be incomplete. Refresh fetches it again from Garmin.",
+            healthDaysSummary(1, 0),
+        )
+        assertEquals(
+            "31 earlier health days may be incomplete. Refresh fetches them again from Garmin, newest first. " +
+                "Garmin has no more data for 1 incomplete day, so it is not fetched again.",
+            healthDaysSummary(31, 1),
+        )
+        assertEquals(
+            "No earlier health day needs fetching again. " +
+                "Garmin has no more data for 14 incomplete days, so they are not fetched again.",
+            healthDaysSummary(0, 14),
+        )
     }
 }

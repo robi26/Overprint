@@ -17,6 +17,7 @@ data class HealthDayStatusEntity(
     val summaryFetchedAtMillis: Long?,
     val seriesFetchedAtMillis: Long?,
     val lastUploadMillis: Long?,
+    val garminFinalAtMillis: Long?,
 )
 
 @Dao
@@ -34,6 +35,10 @@ interface HealthDayStatusDao {
     @Query("SELECT date FROM daily_health WHERE date NOT IN (SELECT date FROM health_day_status)")
     suspend fun datesWithoutStatus(): List<String>
 
+    /** The watch's latest upload Garmin has reported, with any day's summary. */
+    @Query("SELECT MAX(lastUploadMillis) FROM health_day_status")
+    suspend fun latestUpload(): Long?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: HealthDayStatusEntity)
 }
@@ -44,6 +49,7 @@ internal fun HealthDayStatusEntity.toModel() = HealthDayStatus(
     summaryFetchedAtMillis = summaryFetchedAtMillis,
     seriesFetchedAtMillis = seriesFetchedAtMillis,
     lastUploadMillis = lastUploadMillis,
+    garminFinalAtMillis = garminFinalAtMillis,
 )
 
 internal fun HealthDayStatus.toEntity() = HealthDayStatusEntity(
@@ -52,4 +58,5 @@ internal fun HealthDayStatus.toEntity() = HealthDayStatusEntity(
     summaryFetchedAtMillis = summaryFetchedAtMillis,
     seriesFetchedAtMillis = seriesFetchedAtMillis,
     lastUploadMillis = lastUploadMillis,
+    garminFinalAtMillis = garminFinalAtMillis,
 )
