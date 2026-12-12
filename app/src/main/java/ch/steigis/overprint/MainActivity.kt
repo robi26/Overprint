@@ -61,6 +61,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import ch.steigis.overprint.data.backup.BackupFormat
 import ch.steigis.overprint.data.backup.StagedBackup
+import ch.steigis.overprint.data.remote.garmin.healthDaysGarminCutShort
+import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.domain.model.DataSource
 import ch.steigis.overprint.domain.model.MapMetric
 import ch.steigis.overprint.domain.model.defaultMapMetric
@@ -460,6 +462,13 @@ private fun OverprintNav(
                     backup = state.backup,
                     onExportBackup = { backupSaver.launch(BackupFormat.fileName(LocalDate.now())) },
                     onRestoreBackup = { backupPicker.launch(BackupFormat.OPEN_MIME_TYPES) },
+                    incompleteHealthDays = remember(state.healthDayStatus) {
+                        incompleteHealthDays(state.healthDayStatus.values, LocalDate.now()).size
+                    },
+                    garminCutShortDays = remember(state.healthDayStatus) {
+                        healthDaysGarminCutShort(state.healthDayStatus.values, LocalDate.now()).size
+                    },
+                    onRefreshIncompleteHealth = viewModel::refreshIncompleteHealthDays,
                 )
             }
             composable("detail") {

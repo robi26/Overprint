@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
@@ -27,7 +28,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-internal enum class DayCompleteness { TODAY, COMPLETE, INCOMPLETE, UNVERIFIED }
+internal enum class DayCompleteness { TODAY, COMPLETE, INCOMPLETE, GARMIN_CUT_SHORT, UNVERIFIED }
 
 /** [advice] says what refreshing would do; it is left out when the person is not signed in to Garmin. */
 internal data class DayStatusText(
@@ -67,6 +68,12 @@ internal fun dayStatusText(
                 "Loaded ${LOADED.format(Instant.ofEpochMilli(it).atZone(zone))}."
             } ?: "Garmin had the whole day when it was loaded.",
         )
+        status.garminHasNoMoreData -> DayStatusText(
+            DayCompleteness.GARMIN_CUT_SHORT,
+            "Incomplete at Garmin",
+            upTo?.let { "Garmin's data for this day stops at $it, and it has no more." }
+                ?: "Garmin has no summary for this day, and it has no more.",
+        )
         else -> DayStatusText(
             DayCompleteness.INCOMPLETE,
             "Incomplete",
@@ -93,12 +100,14 @@ internal fun HealthDayStatusRow(
     val tint = when (text.kind) {
         DayCompleteness.COMPLETE -> MaterialTheme.colorScheme.primary
         DayCompleteness.INCOMPLETE -> MaterialTheme.colorScheme.error
+        DayCompleteness.GARMIN_CUT_SHORT -> MaterialTheme.colorScheme.onSurfaceVariant
         DayCompleteness.UNVERIFIED -> MaterialTheme.colorScheme.tertiary
         DayCompleteness.TODAY -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val icon = when (text.kind) {
         DayCompleteness.COMPLETE -> Icons.Outlined.CheckCircle
         DayCompleteness.INCOMPLETE -> Icons.Outlined.WarningAmber
+        DayCompleteness.GARMIN_CUT_SHORT -> Icons.Outlined.Info
         DayCompleteness.UNVERIFIED -> Icons.Outlined.HelpOutline
         DayCompleteness.TODAY -> Icons.Outlined.Schedule
     }

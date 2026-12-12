@@ -20,10 +20,16 @@ import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
 import ch.steigis.overprint.data.remote.garmin.garminReachedKnownHistory
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_LIMIT_HOURS
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_READY_MINUTES
+import ch.steigis.overprint.data.remote.garmin.HEALTH_DAY_PAUSE_MILLIS
+import ch.steigis.overprint.data.remote.garmin.HEALTH_REFRESH_RUN_DAYS
+import ch.steigis.overprint.data.remote.garmin.RateLimitBackoff
 import ch.steigis.overprint.data.remote.garmin.SummaryTimes
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
+import ch.steigis.overprint.data.remote.garmin.garminDataFinal
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
+import ch.steigis.overprint.data.remote.garmin.healthDaysGarminCutShort
 import ch.steigis.overprint.data.remote.garmin.healthDaysToRefresh
+import ch.steigis.overprint.data.remote.garmin.incompleteHealthDays
 import ch.steigis.overprint.data.remote.garmin.legacyHealthDayStatus
 import ch.steigis.overprint.data.remote.garmin.healthDateChunks
 import ch.steigis.overprint.data.remote.garmin.healthHistoryRange
@@ -33,6 +39,7 @@ import ch.steigis.overprint.data.remote.garmin.healthReloadMessage
 import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.remote.garmin.mergeDailyHealth
 import ch.steigis.overprint.data.remote.garmin.mergeDailyTraining
+import ch.steigis.overprint.data.remote.garmin.refreshOutcomeMessage
 import ch.steigis.overprint.data.remote.garmin.trainingRequestsFor
 import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
@@ -106,22 +113,39 @@ class ActivityRepository(
         }
     }
 
-    /** Records that a day's summary was asked for at [at], and how far Garmin's data reached then. */
-    private suspend fun noteSummaryFetched(date: String, times: SummaryTimes?, at: Long) {
+    /**
+     * Records that a day's summary was asked for at [at], how far Garmin's data reached then, and
+     * whether that was all Garmin will have ([garminDataFinal], judged by [latestUploadMillis]).
+     */
+    private suspend fun noteSummaryFetched(date: String, times: SummaryTimes?, at: Long, latestUploadMillis: Long?) {
         if (db.health().byDate(date) == null) return
         val existing = db.healthStatus().byDate(date)?.toModel() ?: HealthDayStatus(date)
         // Garmin's data for a day only ever grows, so an answer without the time keeps the old one.
         val dataEnd = listOfNotNull(existing.dataEndLocal, times?.dataEndLocal).maxOrNull()
+        val grew = dataEnd != existing.dataEndLocal
+        val finalAt = when {
+            // Only a real answer says what Garmin has; a failed one leaves the marker as it was.
+            times != null && garminDataFinal(date, at, latestUploadMillis) -> at
+            grew -> null
+            else -> existing.garminFinalAtMillis
+        }
         db.healthStatus().upsert(
             existing.copy(
                 dataEndLocal = dataEnd,
                 summaryFetchedAtMillis = at,
                 lastUploadMillis = times?.lastUploadMillis ?: existing.lastUploadMillis,
+                garminFinalAtMillis = finalAt,
             ).toEntity(),
         )
     }
 
-    /** Records that all of a day's curves were asked for at [at]. */
+    /** The watch's latest known upload: stored, or from today's summary in [batch], whichever is newer. */
+    private suspend fun latestUpload(batch: Map<String, SummaryTimes?>): Long? = listOfNotNull(
+        db.healthStatus().latestUpload(),
+        batch.values.mapNotNull { it?.lastUploadMillis }.maxOrNull(),
+    ).maxOrNull()
+
+    /** Records that all of a day's curves were fetched at [at], none of them failing. */
     private suspend fun noteSeriesFetched(date: String, at: Long) {
         if (db.health().byDate(date) == null) return
         val existing = db.healthStatus().byDate(date)?.toModel() ?: HealthDayStatus(date)
@@ -157,12 +181,99 @@ class ActivityRepository(
         val statuses = db.healthStatus().all().map { it.toModel() }
         val latestUpload = statuses.mapNotNull { it.lastUploadMillis }.maxOrNull()
         val dates = healthDaysToRefresh(statuses, java.time.LocalDate.now(), latestUpload)
-        if (dates.isEmpty()) return
-        consecutiveRuns(dates).asReversed().forEach { (from, to) ->
-            val refresh = dates.filter { it in from.toString()..to.toString() }.toSet()
-            onProgress("Completing health $from – $to")
-            pullAndStoreHealth(client, from, to, refreshDates = refresh, onProgress = onProgress)
-            pullAndStoreTraining(client, from, to, onProgress, refresh = refresh)
+        refreshHealthDates(client, dates, onRun = { from, to, _ -> onProgress("Completing health $from – $to") }, onProgress = onProgress)
+    }
+
+    /**
+     * Fetches [dates] again and replaces what is stored, newest run first. Each run of consecutive
+     * days is stored as it arrives, so a cancel or a rate limit keeps the runs already done.
+     * [onRun] hears about each run before it starts, with how many days are already done.
+     *
+     * These are long runs of requests, so the client pauses before each day's curves and, when
+     * Garmin answers 429, waits and asks again (see [RateLimitBackoff]) instead of giving up.
+     */
+    private suspend fun refreshHealthDates(
+        client: GarminClient,
+        dates: List<String>,
+        onRun: (from: java.time.LocalDate, to: java.time.LocalDate, done: Int) -> Unit,
+        onProgress: (String) -> Unit,
+    ) {
+        val previousBackoff = client.rateLimitBackoff
+        val previousPause = client.dayPauseMillis
+        client.rateLimitBackoff = RateLimitBackoff { seconds, attempt, maxWaits ->
+            onProgress("Garmin asked to slow down. Continuing in $seconds s ($attempt of $maxWaits)")
+        }
+        client.dayPauseMillis = HEALTH_DAY_PAUSE_MILLIS
+        try {
+            var done = 0
+            consecutiveRuns(dates, HEALTH_REFRESH_RUN_DAYS).asReversed().forEach { (from, to) ->
+                val refresh = dates.filter { it in from.toString()..to.toString() }.toSet()
+                onRun(from, to, done)
+                pullAndStoreHealth(client, from, to, refreshDates = refresh, onProgress = onProgress)
+                pullAndStoreTraining(client, from, to, onProgress, refresh = refresh)
+                done += refresh.size
+            }
+        } finally {
+            client.rateLimitBackoff = previousBackoff
+            client.dayPauseMillis = previousPause
+        }
+    }
+
+    /**
+     * Settings → Refresh incomplete days: fetches every stored past day that is not complete and
+     * that Garmin may have more of (see [incompleteHealthDays]), then says how it went (see
+     * [refreshOutcomeMessage]). Days Garmin turns out to have no more data for drop off the list.
+     */
+    suspend fun refreshIncompleteHealthDays(progress: (GarminSyncProgress) -> Unit = {}) {
+        try {
+            val prefs = settings.settings.first()
+            if (!prefs.hasGarminCredentials) {
+                error("Enter your Garmin Connect email and password in Settings")
+            }
+            ensureHealthDayStatus()
+            val today = java.time.LocalDate.now()
+            val dates = incompleteHealthDays(db.healthStatus().all().map { it.toModel() }, today)
+            if (dates.isEmpty()) {
+                progress(GarminSyncProgress(running = false, message = "No earlier health day needs fetching again"))
+                return
+            }
+            val client = syncClient()
+            authenticate(client, prefs, progress)
+            var done = 0
+            try {
+                refreshHealthDates(
+                    client,
+                    dates,
+                    onRun = { from, to, finished ->
+                        done = finished
+                        val range = if (from == to) "$from" else "$from – $to"
+                        progress(GarminSyncProgress(running = true, message = "Completing health $range", current = done, total = dates.size))
+                    },
+                    onProgress = { message ->
+                        progress(GarminSyncProgress(running = true, message = message, current = done, total = dates.size))
+                    },
+                )
+            } catch (err: GarminApiException) {
+                if (err.httpCode != 429) throw err
+                throw IllegalStateException(
+                    "Garmin is still rate-limiting. Fetched $done of ${dates.size} days; " +
+                        "tap Refresh incomplete days again later for the rest.",
+                    err,
+                )
+            }
+            val after = db.healthStatus().all().map { it.toModel() }
+            val noMoreData = healthDaysGarminCutShort(after, today).count { it in dates }
+            val notInFull = incompleteHealthDays(after, today).count { it in dates }
+            progress(
+                GarminSyncProgress(
+                    running = false,
+                    message = refreshOutcomeMessage(dates.size, noMoreData = noMoreData, notInFull = notInFull),
+                    current = dates.size,
+                    total = dates.size,
+                ),
+            )
+        } finally {
+            activeSyncClient = null
         }
     }
 
@@ -186,9 +297,15 @@ class ActivityRepository(
         val day = java.time.LocalDate.parse(date)
         val client = GarminClient()
         authenticate(client, prefs) {}
-        val series = client.pullHealthSeries(day, day) { if (it == date) wanted else emptySet() }
-        // Only a fetch of every curve says anything about the day as a whole.
-        if (force || stored.isEmpty()) noteSeriesFetched(date, System.currentTimeMillis())
+        var failed = false
+        val series = client.pullHealthSeries(
+            day,
+            day,
+            metricsForDate = { if (it == date) wanted else emptySet() },
+            onRequestFailed = { failed = true },
+        )
+        // Only a fetch of every curve, none of them failing, says anything about the whole day.
+        if ((force || stored.isEmpty()) && !failed) noteSeriesFetched(date, System.currentTimeMillis())
         // A metric Garmin answers with nothing keeps whatever is already stored: a reload that
         // comes back short must not delete curves the day already had.
         storeHealthSeries(series, overwriteDates = if (force) setOf(date) else emptySet())
@@ -298,7 +415,8 @@ class ActivityRepository(
             val merged = if (existing == null) incoming else mergeDailyHealth(existing, incoming, overwrite = true)
             db.health().upsert(merged.copy(updatedAtMillis = now).toEntity())
         }
-        times.forEach { (d, t) -> noteSummaryFetched(d, t, fetchedAt) }
+        val latestUpload = latestUpload(times)
+        times.forEach { (d, t) -> noteSummaryFetched(d, t, fetchedAt, latestUpload) }
         return db.health().byDate(date)?.toModel()
     }
 
@@ -625,7 +743,8 @@ class ActivityRepository(
             val merged = if (existing == null) incoming else mergeDailyHealth(existing, incoming, overwrite)
             db.health().upsert(merged.copy(updatedAtMillis = now).toEntity())
         }
-        summaryTimes.forEach { (date, times) -> noteSummaryFetched(date, times, summaryFetchedAt) }
+        val latestUpload = latestUpload(summaryTimes)
+        summaryTimes.forEach { (date, times) -> noteSummaryFetched(date, times, summaryFetchedAt, latestUpload) }
         val storedMetrics = db.healthSamples().presentMetrics(start.toString(), end.toString())
             .groupBy({ it.date }, { it.metric })
             .mapValues { (_, names) ->
@@ -634,6 +753,8 @@ class ActivityRepository(
         val hrvDates = db.health().datesWithHrv(start.toString(), end.toString()).toSet()
         // Days whose every curve is asked for: refreshed ones, and those with none stored yet.
         val fullSeriesDates = mutableSetOf<String>()
+        // Days with a curve request Garmin failed: their curves are not known to be whole.
+        val failedSeriesDates = mutableSetOf<String>()
         runCatching {
             val series = client.pullHealthSeries(
                 start,
@@ -645,10 +766,11 @@ class ActivityRepository(
                         .also { if (it.isNotEmpty() && (refreshAll || stored.isEmpty())) fullSeriesDates += date }
                 },
                 onProgress = onProgress,
+                onRequestFailed = { failedSeriesDates += it },
             )
             storeHealthSeries(series, overwriteDates = refreshDates)
             val seriesFetchedAt = System.currentTimeMillis()
-            fullSeriesDates.forEach { noteSeriesFetched(it, seriesFetchedAt) }
+            (fullSeriesDates - failedSeriesDates).forEach { noteSeriesFetched(it, seriesFetchedAt) }
             noteHealthChartRange(start, end)
         }.onFailure { err ->
             if (err is CancellationException) throw err

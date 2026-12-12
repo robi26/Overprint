@@ -8,6 +8,15 @@ import java.time.ZoneId
 internal const val HEALTH_REFRESH_PER_SYNC = 14
 
 /**
+ * Longest run of consecutive days fetched again in one go. A run is stored only once it is all
+ * in, so this is what a cancel or a lasting rate limit can lose: about a minute of requests.
+ */
+internal const val HEALTH_REFRESH_RUN_DAYS = 7
+
+/** Without a known watch upload, a day this long over is taken as final at Garmin. */
+private const val GARMIN_FINAL_AFTER_DAYS = 7L
+
+/**
  * The two times Garmin's daily summary gives about the data behind it. [dataEndLocal] is
  * `wellnessEndTimeLocal` (how far the day's data reaches, local wall-clock millis read as UTC);
  * [lastUploadMillis] is `lastSyncTimestampGMT`, which Garmin fills in for the current day only.
@@ -79,6 +88,71 @@ internal fun healthDaysToRefresh(
         .sortedDescending()
         .take(max)
         .toList()
+}
+
+/**
+ * Whether Garmin's answer for [date], fetched at [fetchedAtMillis], is all it will ever have: the
+ * day was over by then and the watch had uploaded since ([latestUploadMillis]), or, without a known
+ * upload, the day was over for a week. A day still short then is short at Garmin for good.
+ */
+internal fun garminDataFinal(
+    date: String,
+    fetchedAtMillis: Long,
+    latestUploadMillis: Long?,
+    zone: ZoneId = ZoneId.systemDefault(),
+): Boolean {
+    val day = runCatching { LocalDate.parse(date) }.getOrNull() ?: return false
+    val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    if (fetchedAtMillis < end) return false
+    return (latestUploadMillis != null && latestUploadMillis >= end) ||
+        fetchedAtMillis >= end + GARMIN_FINAL_AFTER_DAYS * DAY_MILLIS
+}
+
+/**
+ * Every stored past day that is not complete and that Garmin may still have more of, newest
+ * first: what Settings → Refresh incomplete days fetches. Unlike [healthDaysToRefresh] it has no
+ * age limit, no cap and no upload check, because the person asked for it. Days Garmin has no more
+ * data for ([HealthDayStatus.garminHasNoMoreData]) are left out: asking again changes nothing.
+ */
+internal fun incompleteHealthDays(statuses: Collection<HealthDayStatus>, today: LocalDate): List<String> {
+    val todayIso = today.toString()
+    return statuses
+        .filter { it.date < todayIso && !it.complete && !it.garminHasNoMoreData }
+        .map { it.date }
+        .sortedDescending()
+}
+
+/** Past days that are incomplete because Garmin itself never got all of them, newest first. */
+internal fun healthDaysGarminCutShort(statuses: Collection<HealthDayStatus>, today: LocalDate): List<String> {
+    val todayIso = today.toString()
+    return statuses
+        .filter { it.date < todayIso && !it.complete && it.garminHasNoMoreData }
+        .map { it.date }
+        .sortedDescending()
+}
+
+/**
+ * What Refresh incomplete days says at the end, after fetching [fetched] days again: of those,
+ * [noMoreData] are still incomplete because Garmin has nothing more, and [notInFull] because some
+ * of their data could not be fetched this time.
+ */
+internal fun refreshOutcomeMessage(fetched: Int, noMoreData: Int, notInFull: Int): String {
+    val head = "Fetched $fetched ${if (fetched == 1) "day" else "days"} again."
+    if (fetched == 1) {
+        return when {
+            noMoreData > 0 -> "$head It is still incomplete: Garmin has no more data for it."
+            notInFull > 0 -> "$head It is still incomplete: not all of its data came through. Try again later."
+            else -> "$head It is complete now."
+        }
+    }
+    if (noMoreData == 0 && notInFull == 0) return "$head All of them are complete now."
+    val parts = buildList {
+        if (noMoreData == 1) add("1 is still incomplete because Garmin has no more data for it.")
+        if (noMoreData > 1) add("$noMoreData are still incomplete because Garmin has no more data for them.")
+        if (notInFull == 1) add("1 did not come through in full. Try again later.")
+        if (notInFull > 1) add("$notInFull did not come through in full. Try again later.")
+    }
+    return (listOf(head) + parts).joinToString(" ")
 }
 
 /** Splits [dates] into runs of consecutive days, each at most [maxDays] long, oldest first. */
