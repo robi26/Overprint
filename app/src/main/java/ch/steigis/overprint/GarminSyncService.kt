@@ -35,7 +35,14 @@ class GarminSyncService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
 
     private fun ensureChannel() {
         val manager = getSystemService(NotificationManager::class.java)
@@ -50,6 +57,7 @@ class GarminSyncService : Service() {
     companion object {
         private const val CHANNEL_ID = "garmin_sync"
         private const val NOTIFICATION_ID = 42
+        private const val ACTION_STOP = "ch.steigis.overprint.STOP_SYNC_SERVICE"
 
         fun start(context: Context) {
             runCatching {
@@ -60,11 +68,20 @@ class GarminSyncService : Service() {
             }
         }
 
+        /**
+         * Stops the service once it is running. A plain stopService right after [start] can land
+         * before onCreate has called startForeground, and Android then kills the app for a
+         * foreground service that never started; a stop request queued behind the start cannot.
+         * Call only after [start].
+         */
         fun stop(context: Context) {
+            val app = context.applicationContext
             runCatching {
-                context.applicationContext.stopService(
-                    Intent(context.applicationContext, GarminSyncService::class.java),
-                )
+                app.startService(Intent(app, GarminSyncService::class.java).setAction(ACTION_STOP))
+            }.onFailure {
+                // Not allowed to start a service now (the app is in the background): the service
+                // is long running, so a plain stop is safe.
+                runCatching { app.stopService(Intent(app, GarminSyncService::class.java)) }
             }
         }
     }

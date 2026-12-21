@@ -21,10 +21,10 @@ class SyncWakeLock(context: Context) {
 
     @Synchronized
     fun release() {
-        lock?.let { held ->
-            if (held.isHeld) held.release()
-        }
+        val held = lock ?: return
+        if (held.isHeld) held.release()
         lock = null
+        // Only after this lock started the service: a stop request would otherwise start it.
         GarminSyncService.stop(appContext)
     }
 
