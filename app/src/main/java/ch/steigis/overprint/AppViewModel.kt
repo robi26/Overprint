@@ -45,6 +45,7 @@ import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DailyHealth
 import ch.steigis.overprint.domain.model.DailyTraining
+import ch.steigis.overprint.domain.model.DataSource
 import ch.steigis.overprint.domain.model.HealthChartReload
 import ch.steigis.overprint.domain.model.HealthDayStatus
 import ch.steigis.overprint.domain.model.HealthReloadState
@@ -155,8 +156,14 @@ class AppViewModel(
             }
         }
         viewModelScope.launch {
-            combine(repo.activities, repo.rawFileChanges) { _, _ -> }.collectLatest {
-                val summary = runCatching { repo.rawFilesSummary() }.getOrNull() ?: return@collectLatest
+            // Counted from the list already in memory: a sync saving many activities costs one
+            // folder listing each, no query.
+            combine(repo.activities, repo.rawFileChanges) { acts, _ -> acts }.collectLatest { acts ->
+                val ids = runCatching { repo.rawFileIds() }.getOrNull() ?: return@collectLatest
+                val summary = RawFilesSummary(
+                    stored = acts.count { it.id in ids },
+                    garminMissing = acts.count { it.source == DataSource.GARMIN && it.id !in ids },
+                )
                 _state.update { it.copy(rawFiles = it.rawFiles.copy(summary = summary)) }
             }
         }

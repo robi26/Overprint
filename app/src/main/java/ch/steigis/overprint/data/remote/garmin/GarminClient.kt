@@ -49,6 +49,8 @@ class GarminApiException(
     val httpCode: Int,
     val requestUrl: String,
     detail: String,
+    /** Garmin's `Retry-After` header on a 429, if it sent one. */
+    val retryAfter: String? = null,
 ) : RuntimeException(userMessage(httpCode, requestUrl, detail)) {
     /** Garmin rejected the credentials, as opposed to being unreachable or broken. */
     val isAuthFailure: Boolean get() = httpCode == 401 || httpCode == 403
@@ -777,6 +779,9 @@ class GarminClient {
                 remember(template)
                 return result
             } catch (err: GarminApiException) {
+                // A rate limit holds for every URL; another template would only wait again.
+                // (A 401/403 may be one host refusing the token, so the next one is still tried.)
+                if (err.httpCode == 429) throw err
                 lastError = err
             }
         }
@@ -937,7 +942,7 @@ class GarminClient {
                 val backoff = rateLimitBackoff
                 if (err.httpCode != 429 || backoff == null || waits >= backoff.maxWaits) throw err
                 waits++
-                val seconds = rateLimitWaitSeconds(null, waits)
+                val seconds = rateLimitWaitSeconds(err.retryAfter, waits)
                 backoff.onWait(seconds, waits, backoff.maxWaits)
                 pause(seconds * 1000L)
             }
@@ -979,7 +984,7 @@ class GarminClient {
             lastRequestedUrl = resp.request.url.toString()
             val bytes = resp.body?.bytes() ?: ByteArray(0)
             if (!resp.isSuccessful) {
-                throw GarminApiException(resp.code, lastRequestedUrl, bodyShape(bytes))
+                throw GarminApiException(resp.code, lastRequestedUrl, bodyShape(bytes), resp.header("Retry-After"))
             }
             if (bytes.isEmpty()) error("Empty Garmin response from $lastRequestedUrl")
             if (expectJson) {

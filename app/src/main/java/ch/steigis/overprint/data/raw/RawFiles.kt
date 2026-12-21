@@ -84,12 +84,39 @@ class RawFileStore(private val dir: File) {
         val base = name.removeSuffix(".gz")
         val ext = base.substringAfterLast('.', "")
         if (RawFormat.fromExtension(ext) == null) return null
-        return base.substringBeforeLast('.')
+        return decodeId(base.substringBeforeLast('.'))
     }
 }
 
-/** Activity ids are `garmin-<n>`, `file-<hash>-<size>` or `demo-…`; keep a file name safe anyway. */
-private fun safeName(activityId: String): String = activityId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+/**
+ * An activity id as a file name. Ids are `garmin-<n>`, `file-<hash>-<size>` or `demo-…` and pass
+ * unchanged; any other character becomes `%XX` (UTF-8), so [decodeId] gets the id back exactly.
+ */
+private fun safeName(activityId: String): String = buildString {
+    activityId.toByteArray(Charsets.UTF_8).forEach { b ->
+        val c = (b.toInt() and 0xFF).toChar()
+        if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '.' || c == '_' || c == '-') append(c)
+        else append('%').append("%02X".format(b.toInt() and 0xFF))
+    }
+}
+
+private fun decodeId(name: String): String {
+    if ('%' !in name) return name
+    val out = java.io.ByteArrayOutputStream()
+    var i = 0
+    while (i < name.length) {
+        val c = name[i]
+        val hex = if (c == '%' && i + 2 < name.length) name.substring(i + 1, i + 3).toIntOrNull(16) else null
+        if (hex != null) {
+            out.write(hex)
+            i += 3
+        } else {
+            out.write(c.code)
+            i++
+        }
+    }
+    return out.toString(Charsets.UTF_8.name())
+}
 
 /**
  * The plain file's name in the shared folder: `<yyyy-MM-dd>_<activityId>.<ext>`, so the folder
@@ -105,10 +132,11 @@ fun mirrorFileName(
     return "${date}_${safeName(activityId)}.${format.extension}"
 }
 
-private val MIRROR_NAME = Regex("""^\d{4}-\d{2}-\d{2}_([A-Za-z0-9._-]+)\.(fit|gpx|tcx)$""", RegexOption.IGNORE_CASE)
+private val MIRROR_NAME =
+    Regex("""^\d{4}-\d{2}-\d{2}_((?:[A-Za-z0-9._-]|%[0-9A-F]{2})+)\.(fit|gpx|tcx)$""", RegexOption.IGNORE_CASE)
 
 /** The activity id in a name written by [mirrorFileName], or null for any other file. */
-fun activityIdFromMirrorName(name: String): String? = MIRROR_NAME.matchEntire(name)?.groupValues?.get(1)
+fun activityIdFromMirrorName(name: String): String? = MIRROR_NAME.matchEntire(name)?.groupValues?.get(1)?.let(::decodeId)
 
 /** The Garmin activity id in an Overprint activity id such as `garmin-123`, or null. */
 fun garminExternalId(activityId: String): String? =

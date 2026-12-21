@@ -74,6 +74,19 @@ class RawFilesTest {
         assertEquals(id, activityIdFromMirrorName(name))
     }
 
+    @Test fun unusualIdsComeBackExactly() {
+        val id = "file-Zürich lauf/1:2%"
+        val store = RawFileStore(tmp.root)
+        store.write(id, RawFormat.FIT, fit)
+        assertEquals(setOf(id), store.ids())
+        assertArrayEquals(fit, store.read(id)!!.bytes)
+        val name = mirrorFileName(id, 0L, RawFormat.FIT, ZoneId.of("UTC"))
+        assertTrue(name, name.matches(Regex("[A-Za-z0-9._%-]+")))
+        assertEquals(id, activityIdFromMirrorName(name))
+        // A % that is not an escape is not a name Overprint wrote.
+        assertNull(activityIdFromMirrorName("2026-01-01_a%zz.fit"))
+    }
+
     @Test fun formatComesFromContentBeforeName() {
         assertEquals(RawFormat.FIT, rawFormatOf(fit, "track.gpx"))
         assertEquals(RawFormat.GPX, rawFormatOf("<?xml version=\"1.0\"?><gpx version=\"1.1\">".toByteArray(), "a.bin"))

@@ -15,7 +15,10 @@ interface RawFolder {
 
     fun read(fileId: String): ByteArray
 
-    /** Writes [bytes] as [name], replacing a file of that name. [existingId] is its id from [list], if known. */
+    /**
+     * Writes [bytes] as [name], replacing the file [existingId] (its id from [list]) when the
+     * folder already has one of that name.
+     */
     fun write(name: String, bytes: ByteArray, existingId: String? = null)
 
     fun delete(fileId: String)
@@ -58,16 +61,16 @@ class SafRawFolder(private val context: Context, private val tree: Uri) : RawFol
             ?: error("Could not read a file in the folder")
 
     override fun write(name: String, bytes: ByteArray, existingId: String?) {
-        if (existingId != null) {
-            val uri = DocumentsContract.buildDocumentUriUsingTree(tree, existingId)
-            resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: error("Could not write $name")
-            return
-        }
-        // Write under a temporary name first, so a sync tool never picks up half a file.
+        // Write under a temporary name first, so a sync tool never picks up half a file. A file
+        // being replaced goes only once the new one is complete: at worst it is missing for a
+        // moment, never truncated.
         val partial = DocumentsContract.createDocument(resolver, folderUri, MIME, name + PARTIAL_SUFFIX)
             ?: error("Could not create $name in the folder")
         try {
             resolver.openOutputStream(partial, "w")?.use { it.write(bytes) } ?: error("Could not write $name")
+            if (existingId != null) {
+                DocumentsContract.deleteDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, existingId))
+            }
             DocumentsContract.renameDocument(resolver, partial, name) ?: error("Could not rename $name")
         } catch (err: Exception) {
             runCatching { DocumentsContract.deleteDocument(resolver, partial) }

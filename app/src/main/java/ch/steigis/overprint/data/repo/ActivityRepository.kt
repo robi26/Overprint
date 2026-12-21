@@ -597,6 +597,7 @@ class ActivityRepository(
                         ),
                     )
                     save(stored)
+                    unnamed -= summary.id
                     // Kept even when it could not be parsed: a later parser may read it.
                     downloaded?.let { keepRawFile(stored.activity, RawFormat.FIT, it) }
                     skipFetch += summary.id
@@ -608,6 +609,12 @@ class ActivityRepository(
             }
             if (listed == 0) {
                 error("Garmin returned 0 activities (${client.lastListDiagnostic}).")
+            }
+            // The walk reached the end of the list (or its 2000-activity cap) without Garmin listing
+            // these (deleted on Connect): name them by their sport, so later syncs stop walking.
+            unnamed.forEach { id ->
+                val left = db.activities().byId(id)?.toModel() ?: return@forEach
+                db.activities().upsert(left.copy(name = "${left.type.displayName} activity").toEntity())
             }
             val summaryText = when {
                 imported == 0 -> "No new Garmin activities"
@@ -880,15 +887,8 @@ class ActivityRepository(
         }
     }
 
-    /** How many activities have their original file stored, and how many Garmin ones lack it. */
-    suspend fun rawFilesSummary(): RawFilesSummary = withContext(Dispatchers.IO) {
-        val ids = rawStore.ids()
-        val activities = db.activities().all()
-        RawFilesSummary(
-            stored = activities.count { it.id in ids },
-            garminMissing = activities.count { it.source == DataSource.GARMIN.name && it.id !in ids },
-        )
-    }
+    /** The ids of the activities whose original file is stored. */
+    suspend fun rawFileIds(): Set<String> = withContext(Dispatchers.IO) { rawStore.ids() }
 
     /**
      * Settings → Download missing FIT files: fetches the FIT file of every Garmin activity that
@@ -911,6 +911,7 @@ class ActivityRepository(
             val client = syncClient()
             authenticate(client, prefs, progress)
             var done = 0
+            var fetched = 0
             val warnings = mutableListOf<String>()
             client.rateLimitBackoff = RateLimitBackoff { seconds, attempt, maxWaits ->
                 progress(
@@ -937,6 +938,7 @@ class ActivityRepository(
                     try {
                         val fit = client.downloadFitBytes(activity.externalId)
                         keepRawFile(activity, RawFormat.FIT, fit)
+                        fetched++
                         if (!activity.hasTrack) {
                             save(parseRawFile(activity.id, RawFile(RawFormat.FIT, fit)).keeping(activity))
                         }
@@ -959,7 +961,6 @@ class ActivityRepository(
                     err,
                 )
             }
-            val fetched = done - warnings.size
             progress(
                 GarminSyncProgress(
                     running = false,
@@ -982,21 +983,26 @@ class ActivityRepository(
         withContext(Dispatchers.IO) {
             val folder = rawFolder() ?: error("Choose a folder first")
             val present = folder.list()
-            present.filterKeys { it.endsWith(PARTIAL_SUFFIX) }.values.forEach { runCatching { folder.delete(it.id) } }
+            // Only Overprint's own leftovers: other apps may be writing .part files there too.
+            present.filterKeys { name ->
+                name.endsWith(PARTIAL_SUFFIX) && activityIdFromMirrorName(name.removeSuffix(PARTIAL_SUFFIX)) != null
+            }.values.forEach { runCatching { folder.delete(it.id) } }
             val inFolder = present.mapNotNullTo(HashSet()) { (name, file) -> folderActivityId(name, file) }
             val todo = rawStore.ids().filter { it !in inFolder }.mapNotNull { id ->
                 val activity = db.activities().byId(id)?.toModel() ?: return@mapNotNull null
                 val format = rawStore.format(id) ?: return@mapNotNull null
                 activity to format
             }
+            var copied = 0
             todo.forEachIndexed { i, (activity, format) ->
                 ensureActive()
                 progress(i, todo.size)
                 val raw = rawStore.read(activity.id) ?: return@forEachIndexed
                 folder.write(mirrorFileName(activity.id, activity.startTimeMillis, format), raw.bytes)
+                copied++
             }
             _rawFolderProblem.value = null
-            todo.size
+            copied
         }
 
     /**
@@ -1048,20 +1054,17 @@ class ActivityRepository(
         if (alreadyComplete(id, deleted)) return FolderOutcome.SKIPPED
         val existing = db.activities().byId(id)?.toModel()
         val raw = RawFile(format, bytes)
-        storeRawFile(id, format, bytes)
         // A name Overprint gave the file says nothing about the activity; one a person gave may.
         val givenName = name.takeIf { activityIdFromMirrorName(name) == null }
-        return when {
-            existing == null -> {
-                save(parseRawFile(id, raw, givenName))
-                FolderOutcome.ADDED
-            }
-            !existing.hasTrack -> {
-                save(parseRawFile(id, raw, givenName).keeping(existing))
-                FolderOutcome.RESTORED
-            }
-            else -> FolderOutcome.RESTORED
+        // Parsed before it is stored, so a file that cannot be read leaves nothing behind.
+        val parsed = when {
+            existing == null -> parseRawFile(id, raw, givenName)
+            !existing.hasTrack -> parseRawFile(id, raw, givenName).keeping(existing)
+            else -> null
         }
+        withContext(Dispatchers.IO) { storeRawFile(id, format, bytes) }
+        parsed?.let { save(it) }
+        return if (existing == null) FolderOutcome.ADDED else FolderOutcome.RESTORED
     }
 
     /** Whether [id] needs nothing from the folder: in the trash, or stored with its file and a track. */
