@@ -1,5 +1,6 @@
 package ch.steigis.overprint.data.parse
 
+import ch.steigis.overprint.data.raw.sha256Hex
 import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DataSource
@@ -214,22 +215,39 @@ object TcxParser {
 }
 
 object ActivityFileParser {
-    fun parse(bytes: ByteArray, fileName: String): ActivityDetail {
-        val id = "file-${fileName.hashCode()}-${bytes.size}"
+    /**
+     * The activity id an imported file gets, from its content: the same file has the same id
+     * whatever it is called or which folder it comes from. (Files imported before were
+     * `file-<name hash>-<size>`; they keep those ids.)
+     */
+    fun idFor(bytes: ByteArray): String = "file-" + sha256Hex(bytes).take(16)
+
+    /**
+     * Parses an imported file. [nameFromFile] false names the activity from its content (or its
+     * sport and date) instead of the file name, for files whose name says nothing about it.
+     */
+    fun parse(
+        bytes: ByteArray,
+        fileName: String,
+        id: String = idFor(bytes),
+        nameFromFile: Boolean = true,
+    ): ActivityDetail {
         val lower = fileName.lowercase()
+        val base = fileName.substringBeforeLast('.').takeIf { nameFromFile }
+        val whole = fileName.takeIf { nameFromFile }
         return when {
             lower.endsWith(".fit") || (bytes.size > 8 && bytes.copyOfRange(8, 12).toString(Charsets.US_ASCII) == ".FIT") ->
-                FitParser.parse(bytes, id, fileName.substringBeforeLast('.'))
-            lower.endsWith(".gpx") -> GpxParser.parse(bytes.inputStream(), id, fileName.substringBeforeLast('.'))
-            lower.endsWith(".tcx") -> TcxParser.parse(bytes.inputStream(), id, fileName.substringBeforeLast('.'))
+                FitParser.parse(bytes, id, base)
+            lower.endsWith(".gpx") -> GpxParser.parse(bytes.inputStream(), id, base)
+            lower.endsWith(".tcx") -> TcxParser.parse(bytes.inputStream(), id, base)
             bytes.size > 8 && bytes.copyOfRange(8, 12).contentEquals(".FIT".toByteArray()) ->
-                FitParser.parse(bytes, id, fileName)
+                FitParser.parse(bytes, id, whole)
             else -> {
                 val text = runCatching { bytes.toString(Charsets.UTF_8).take(80) }.getOrNull().orEmpty()
                 when {
-                    text.contains("<gpx") -> GpxParser.parse(bytes.inputStream(), id, fileName)
-                    text.contains("<TrainingCenterDatabase") -> TcxParser.parse(bytes.inputStream(), id, fileName)
-                    else -> FitParser.parse(bytes, id, fileName)
+                    text.contains("<gpx") -> GpxParser.parse(bytes.inputStream(), id, whole)
+                    text.contains("<TrainingCenterDatabase") -> TcxParser.parse(bytes.inputStream(), id, whole)
+                    else -> FitParser.parse(bytes, id, whole)
                 }
             }
         }

@@ -46,6 +46,11 @@ data class AppSettings(
     val sleepBackfilled: Boolean = false,
     /** Whether the days stored before the app read training metrics have had them fetched once. */
     val trainingBackfilled: Boolean = false,
+    /**
+     * The folder (a Storage Access Framework tree URI) that gets a plain copy of every original
+     * activity file, or blank. Tied to this device's grant, so never part of a backup.
+     */
+    val rawFolderUri: String = "",
 ) {
     val hasGarminCredentials: Boolean
         get() = garminUsername.isNotBlank() && garminPassword.isNotBlank()
@@ -59,7 +64,8 @@ data class AppSettings(
         "garminPassword=${mask(garminPassword)}, garminToken=${mask(garminToken)}, " +
         "maxHeartRate=$maxHeartRate, ftpWatts=$ftpWatts, themeMode=$themeMode, " +
         "healthHistoryOldest=$healthHistoryOldest, hrvBackfilled=$hrvBackfilled, " +
-        "sleepBackfilled=$sleepBackfilled, trainingBackfilled=$trainingBackfilled)"
+        "sleepBackfilled=$sleepBackfilled, trainingBackfilled=$trainingBackfilled, " +
+        "rawFolderUri=$rawFolderUri)"
 
     private fun mask(value: String) = if (value.isBlank()) "<unset>" else "<set>"
 
@@ -111,6 +117,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.HRV_BACKFILLED] = next.hrvBackfilled
             prefs[Keys.SLEEP_BACKFILLED] = next.sleepBackfilled
             prefs[Keys.TRAINING_BACKFILLED] = next.trainingBackfilled
+            prefs[Keys.RAW_FOLDER] = next.rawFolderUri
         }
     }
 
@@ -142,6 +149,7 @@ class SettingsStore(private val context: Context) {
         hrvBackfilled = this[Keys.HRV_BACKFILLED] ?: false,
         sleepBackfilled = this[Keys.SLEEP_BACKFILLED] ?: false,
         trainingBackfilled = this[Keys.TRAINING_BACKFILLED] ?: false,
+        rawFolderUri = this[Keys.RAW_FOLDER] ?: "",
     )
 
     internal object Keys {
@@ -158,6 +166,7 @@ class SettingsStore(private val context: Context) {
         val HRV_BACKFILLED = booleanPreferencesKey("hrv_backfilled")
         val SLEEP_BACKFILLED = booleanPreferencesKey("sleep_backfilled")
         val TRAINING_BACKFILLED = booleanPreferencesKey("training_backfilled")
+        val RAW_FOLDER = stringPreferencesKey("raw_folder_uri")
     }
 }
 

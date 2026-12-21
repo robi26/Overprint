@@ -167,6 +167,10 @@ interface ActivityDao {
     @Query("SELECT id FROM activities WHERE deleted = 1")
     suspend fun deletedIds(): List<String>
 
+    /** Activities starting in [from]..[to] (epoch millis), trash included. */
+    @Query("SELECT * FROM activities WHERE startTimeMillis BETWEEN :from AND :to")
+    suspend fun startingBetween(from: Long, to: Long): List<ActivityEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ActivityEntity)
 

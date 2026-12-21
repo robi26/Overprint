@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import ch.steigis.overprint.BackupState
+import ch.steigis.overprint.RawFilesState
 import ch.steigis.overprint.data.prefs.AppSettings
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
 import ch.steigis.overprint.domain.model.Activity
@@ -71,6 +72,13 @@ fun SettingsScreen(
     incompleteHealthDays: Int = 0,
     garminCutShortDays: Int = 0,
     onRefreshIncompleteHealth: () -> Unit = {},
+    rawFiles: RawFilesState = RawFilesState(),
+    onChooseRawFolder: () -> Unit = {},
+    onClearRawFolder: () -> Unit = {},
+    onCopyRawFiles: () -> Unit = {},
+    onImportRawFiles: () -> Unit = {},
+    onCancelRawTask: () -> Unit = {},
+    onDownloadMissingFit: () -> Unit = {},
 ) {
     var username by remember { mutableStateOf(settings.garminUsername) }
     var password by remember { mutableStateOf(settings.garminPassword) }
@@ -216,6 +224,17 @@ fun SettingsScreen(
                 Text("Refresh incomplete days")
             }
         }
+        OriginalFilesSection(
+            rawFiles = rawFiles,
+            canDownload = settings.hasGarminCredentials,
+            busy = garminSync.running || backup.running,
+            onChooseFolder = onChooseRawFolder,
+            onClearFolder = onClearRawFolder,
+            onCopy = onCopyRawFiles,
+            onImport = onImportRawFiles,
+            onCancel = onCancelRawTask,
+            onDownloadMissing = onDownloadMissingFit,
+        )
         Button(onClick = onImport, modifier = Modifier.fillMaxWidth()) { Text("Import FIT / GPX / TCX") }
 
         Text("Backup", style = MaterialTheme.typography.titleMedium)
@@ -279,6 +298,94 @@ fun SettingsScreen(
         Text("About", style = MaterialTheme.typography.titleMedium)
         Text("Overprint shows activities you import or download from Garmin Connect. It does not record workouts. Not affiliated with Garmin.")
     }
+}
+
+/**
+ * Settings → Original files: how many original activity files are stored, the shared folder that
+ * gets a plain copy of each, and the actions that fill the store or the folder.
+ */
+@Composable
+private fun OriginalFilesSection(
+    rawFiles: RawFilesState,
+    canDownload: Boolean,
+    busy: Boolean,
+    onChooseFolder: () -> Unit,
+    onClearFolder: () -> Unit,
+    onCopy: () -> Unit,
+    onImport: () -> Unit,
+    onCancel: () -> Unit,
+    onDownloadMissing: () -> Unit,
+) {
+    val idle = !busy && !rawFiles.running
+    val folderUsable = rawFiles.folderName != null && rawFiles.folderAccess
+    Text("Original files", style = MaterialTheme.typography.titleMedium)
+    Text(originalFilesSummary(rawFiles.summary.stored, if (canDownload) rawFiles.summary.garminMissing else 0))
+    Text(
+        "Choose a folder, for example one Syncthing shares, and Overprint puts a plain copy of " +
+            "each file there (.fit, .gpx or .tcx). Import from folder brings them back, for " +
+            "example on a new phone. The files are not part of the backup.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(rawFiles.folderName?.let { "Folder: $it" } ?: "No folder chosen", fontWeight = FontWeight.SemiBold)
+            if (rawFiles.folderName != null && !rawFiles.folderAccess) {
+                Text(
+                    "Overprint can no longer open this folder. Choose it again.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        if (rawFiles.folderName != null) {
+            TextButton(onClick = onClearFolder, enabled = idle) { Text("Stop copying") }
+        }
+    }
+    OutlinedButton(onClick = onChooseFolder, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+        Text(if (rawFiles.folderName == null) "Choose folder" else "Change folder")
+    }
+    if (folderUsable) {
+        OutlinedButton(onClick = onCopy, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+            Text("Copy missing files to folder")
+        }
+        OutlinedButton(onClick = onImport, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+            Text("Import from folder")
+        }
+    }
+    if (canDownload && rawFiles.summary.garminMissing > 0) {
+        OutlinedButton(onClick = onDownloadMissing, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+            Text("Download missing FIT files")
+        }
+    }
+    if (rawFiles.running) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LinearProgressIndicator(modifier = Modifier.weight(1f))
+            TextButton(onClick = onCancel, modifier = Modifier.padding(start = 8.dp)) { Text("Cancel") }
+        }
+    }
+    if (rawFiles.message.isNotBlank()) {
+        Text(
+            rawFiles.message,
+            color = if (rawFiles.running) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+        )
+    }
+    rawFiles.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+}
+
+/** The Original files section's first line: [stored] files kept, [garminMissing] Garmin activities without one. */
+internal fun originalFilesSummary(stored: Int, garminMissing: Int): String {
+    val kept = when (stored) {
+        0 -> "No original activity file is stored yet."
+        1 -> "Overprint keeps the original file of 1 activity."
+        else -> "Overprint keeps the original files of $stored activities."
+    }
+    val missing = when (garminMissing) {
+        0 -> null
+        1 -> "1 Garmin activity has none yet."
+        else -> "$garminMissing Garmin activities have none yet."
+    }
+    return listOfNotNull(kept, missing).joinToString(" ")
 }
 
 @Composable
