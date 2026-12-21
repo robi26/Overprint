@@ -1,8 +1,15 @@
 package ch.steigis.overprint.data.repo
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import ch.steigis.overprint.data.local.ActivityDeviceEntity
 import ch.steigis.overprint.data.local.ActivityEntity
 import ch.steigis.overprint.data.local.AppDatabase
@@ -14,6 +21,16 @@ import ch.steigis.overprint.data.local.toModel
 import ch.steigis.overprint.data.parse.ActivityFileParser
 import ch.steigis.overprint.data.prefs.AppSettings
 import ch.steigis.overprint.data.prefs.SettingsStore
+import ch.steigis.overprint.data.raw.FolderFile
+import ch.steigis.overprint.data.raw.PARTIAL_SUFFIX
+import ch.steigis.overprint.data.raw.RawFile
+import ch.steigis.overprint.data.raw.RawFileStore
+import ch.steigis.overprint.data.raw.RawFolder
+import ch.steigis.overprint.data.raw.RawFormat
+import ch.steigis.overprint.data.raw.activityIdFromMirrorName
+import ch.steigis.overprint.data.raw.garminExternalId
+import ch.steigis.overprint.data.raw.mirrorFileName
+import ch.steigis.overprint.data.raw.rawFormatOf
 import ch.steigis.overprint.data.remote.garmin.GarminApiException
 import ch.steigis.overprint.data.remote.garmin.GarminClient
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
@@ -24,6 +41,8 @@ import ch.steigis.overprint.data.remote.garmin.HEALTH_DAY_PAUSE_MILLIS
 import ch.steigis.overprint.data.remote.garmin.HEALTH_REFRESH_RUN_DAYS
 import ch.steigis.overprint.data.remote.garmin.RateLimitBackoff
 import ch.steigis.overprint.data.remote.garmin.SummaryTimes
+import ch.steigis.overprint.data.remote.garmin.garminDetailFromFit
+import ch.steigis.overprint.data.remote.garmin.garminPlaceholderName
 import ch.steigis.overprint.data.remote.garmin.consecutiveRuns
 import ch.steigis.overprint.data.remote.garmin.garminDataFinal
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
@@ -72,7 +91,25 @@ import kotlin.math.min
 class ActivityRepository(
     private val db: AppDatabase,
     private val settings: SettingsStore,
+    private val rawStore: RawFileStore,
+    /** Opens the shared folder from its stored URI. */
+    private val openRawFolder: (String) -> RawFolder,
 ) {
+    private val _rawFolderProblem = MutableStateFlow<String?>(null)
+
+    /** Why the last copy to the shared folder failed, or null once a copy worked. */
+    val rawFolderProblem: StateFlow<String?> = _rawFolderProblem
+
+    private val _rawFileChanges = MutableStateFlow(0)
+
+    /** Counts up whenever an original file is stored or removed, so counts of them can be redone. */
+    val rawFileChanges: StateFlow<Int> = _rawFileChanges
+
+    private fun storeRawFile(id: String, format: RawFormat, bytes: ByteArray) {
+        rawStore.write(id, format, bytes)
+        _rawFileChanges.update { it + 1 }
+    }
+
     val activities: Flow<List<Activity>> = db.activities().observeActivities().map { list ->
         list.map { it.toModel() }
     }
@@ -463,8 +500,9 @@ class ActivityRepository(
         else db.activities().search(query).map { it.toModel() }
 
     suspend fun importFile(bytes: ByteArray, fileName: String): Activity {
-        val detail = ActivityFileParser.parse(bytes, fileName)
+        val detail = withContext(Dispatchers.IO) { ActivityFileParser.parse(bytes, fileName) }
         save(detail)
+        rawFormatOf(bytes, fileName)?.let { keepRawFile(detail.activity, it, bytes) }
         return detail.activity
     }
 
@@ -501,6 +539,10 @@ class ActivityRepository(
             val skipFetch = (
                 db.activities().deletedIds() + db.activities().idsWithTrack()
                 ).toHashSet()
+            // Restored from folder files: the list walk goes on past known history to name them.
+            val unnamed = db.activities().all()
+                .filter { it.source == DataSource.GARMIN.name && it.name == garminPlaceholderName(it.externalId) }
+                .mapTo(HashSet()) { it.id }
             val warnings = mutableListOf<String>()
             var imported = 0
             var listed = 0
@@ -521,8 +563,9 @@ class ActivityRepository(
                 listed += page.size
                 page.filter { it.id in skipFetch }.forEach { summary ->
                     mergeListExtras(summary)
+                    unnamed -= summary.id
                 }
-                if (garminReachedKnownHistory(page.map { it.id }, skipFetch)) break
+                if (garminReachedKnownHistory(page.map { it.id }, skipFetch) && unnamed.isEmpty()) break
                 val toFetch = page.filter { it.id !in skipFetch }
                 val batchTotal = imported + toFetch.size
                 toFetch.forEach { summary ->
@@ -535,20 +578,27 @@ class ActivityRepository(
                             warnings = warnings.toList(),
                         ),
                     )
-                    val detail = runCatching { client.downloadFit(summary.externalId) }
-                        .getOrElse { err ->
-                            if (err is CancellationException) throw err
-                            warnings += "${summary.name}: ${err.message ?: err.javaClass.simpleName}"
-                            ActivityDetail(summary.copy(hasTrack = false), emptyList(), emptyList())
-                        }
-                    save(
-                        detail.copy(
-                            activity = detail.activity.withListExtras(summary).copy(
-                                name = summary.name,
-                                location = summary.location ?: detail.activity.location,
-                            ),
+                    // A file kept from an earlier try is read again rather than downloaded.
+                    var downloaded: ByteArray? = null
+                    val detail = runCatching {
+                        val kept = withContext(Dispatchers.IO) { rawStore.read(summary.id) }
+                            ?.takeIf { it.format == RawFormat.FIT }?.bytes
+                        val fit = kept ?: client.downloadFitBytes(summary.externalId).also { downloaded = it }
+                        withContext(Dispatchers.IO) { garminDetailFromFit(fit, summary.externalId) }
+                    }.getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        warnings += "${summary.name}: ${err.message ?: err.javaClass.simpleName}"
+                        ActivityDetail(summary.copy(hasTrack = false), emptyList(), emptyList())
+                    }
+                    val stored = detail.copy(
+                        activity = detail.activity.withListExtras(summary).copy(
+                            name = summary.name,
+                            location = summary.location ?: detail.activity.location,
                         ),
                     )
+                    save(stored)
+                    // Kept even when it could not be parsed: a later parser may read it.
+                    downloaded?.let { keepRawFile(stored.activity, RawFormat.FIT, it) }
                     skipFetch += summary.id
                     imported++
                 }
@@ -787,46 +837,290 @@ class ActivityRepository(
         }
     }
 
+    /** The format of the activity's original file stored in the app, or null when none is. */
+    suspend fun rawFileFormat(id: String): RawFormat? = withContext(Dispatchers.IO) { rawStore.format(id) }
+
     /**
-     * Downloads one Garmin activity's FIT file again and replaces its track, laps and splits,
-     * so data the parser has learned to read since the first sync shows up. Name, location and
-     * notes stay as they are.
+     * Reads one activity's original file again and replaces its track, laps and splits, so data
+     * the parser has learned to read since shows up. Uses the stored file; a Garmin activity
+     * without one is downloaded (and the file kept). Name, location and notes stay as they are.
      */
-    suspend fun resyncGarminActivity(id: String, progress: (GarminSyncProgress) -> Unit = {}): ActivityDetail {
+    suspend fun rereadActivity(id: String, progress: (GarminSyncProgress) -> Unit = {}): ActivityDetail {
         try {
-            val (existing, client) = garminClientFor(id, progress)
-            progress(GarminSyncProgress(running = true, message = "Downloading ${existing.name}"))
-            val fresh = client.downloadFit(existing.externalId)
-            save(
-                ActivityDetail(
-                    activity = fresh.activity.withListExtras(existing).copy(
-                        id = existing.id,
-                        name = existing.name,
-                        location = existing.location ?: fresh.activity.location,
-                        notes = existing.notes,
-                    ),
-                    track = fresh.track.map { it.copy(activityId = existing.id) },
-                    laps = fresh.laps.map { it.copy(activityId = existing.id) },
-                    splits = fresh.splits.map { it.copy(activityId = existing.id) },
-                    devices = fresh.devices.map { it.copy(activityId = existing.id) },
-                ),
-            )
+            val existing = db.activities().byId(id)?.toModel() ?: error("Activity not found")
+            val stored = withContext(Dispatchers.IO) { rawStore.read(id) }
+            val fresh = if (stored != null) {
+                progress(GarminSyncProgress(running = true, message = "Reading ${existing.name}"))
+                parseRawFile(id, stored)
+            } else {
+                val (_, client) = garminClientFor(id, progress)
+                progress(GarminSyncProgress(running = true, message = "Downloading ${existing.name}"))
+                val fit = client.downloadFitBytes(existing.externalId)
+                keepRawFile(existing, RawFormat.FIT, fit)
+                parseRawFile(id, RawFile(RawFormat.FIT, fit))
+            }
+            save(fresh.keeping(existing))
             return get(id) ?: error("Activity not found")
         } finally {
             activeSyncClient = null
         }
     }
 
-    /** The original FIT file of a Garmin activity, straight from Garmin Connect. */
-    suspend fun garminFitFile(id: String, progress: (GarminSyncProgress) -> Unit = {}): ByteArray {
+    /** The activity's original file: the stored copy, or for a Garmin activity, from Garmin Connect. */
+    suspend fun originalFile(id: String, progress: (GarminSyncProgress) -> Unit = {}): RawFile {
         try {
+            withContext(Dispatchers.IO) { rawStore.read(id) }?.let { return it }
             val (existing, client) = garminClientFor(id, progress)
             progress(GarminSyncProgress(running = true, message = "Downloading FIT file"))
-            return client.downloadFitBytes(existing.externalId)
+            val fit = client.downloadFitBytes(existing.externalId)
+            keepRawFile(existing, RawFormat.FIT, fit)
+            return RawFile(RawFormat.FIT, fit)
         } finally {
             activeSyncClient = null
         }
     }
+
+    /** How many activities have their original file stored, and how many Garmin ones lack it. */
+    suspend fun rawFilesSummary(): RawFilesSummary = withContext(Dispatchers.IO) {
+        val ids = rawStore.ids()
+        val activities = db.activities().all()
+        RawFilesSummary(
+            stored = activities.count { it.id in ids },
+            garminMissing = activities.count { it.source == DataSource.GARMIN.name && it.id !in ids },
+        )
+    }
+
+    /**
+     * Settings → Download missing FIT files: fetches the FIT file of every Garmin activity that
+     * has none stored, one at a time with a pause, waiting when Garmin answers 429. An activity
+     * stored without a track is parsed from its file too.
+     */
+    suspend fun downloadMissingFitFiles(progress: (GarminSyncProgress) -> Unit = {}) {
+        try {
+            val prefs = settings.settings.first()
+            if (!prefs.hasGarminCredentials) {
+                error("Enter your Garmin Connect email and password in Settings")
+            }
+            val stored = withContext(Dispatchers.IO) { rawStore.ids() }
+            val missing = db.activities().all().map { it.toModel() }
+                .filter { it.source == DataSource.GARMIN && it.id !in stored && it.externalId.isNotBlank() }
+            if (missing.isEmpty()) {
+                progress(GarminSyncProgress(running = false, message = "Every Garmin activity has its FIT file"))
+                return
+            }
+            val client = syncClient()
+            authenticate(client, prefs, progress)
+            var done = 0
+            val warnings = mutableListOf<String>()
+            client.rateLimitBackoff = RateLimitBackoff { seconds, attempt, maxWaits ->
+                progress(
+                    GarminSyncProgress(
+                        running = true,
+                        message = "Garmin asked to slow down. Continuing in $seconds s ($attempt of $maxWaits)",
+                        current = done,
+                        total = missing.size,
+                        warnings = warnings.toList(),
+                    ),
+                )
+            }
+            try {
+                missing.forEach { activity ->
+                    progress(
+                        GarminSyncProgress(
+                            running = true,
+                            message = "Downloading ${activity.name}",
+                            current = done,
+                            total = missing.size,
+                            warnings = warnings.toList(),
+                        ),
+                    )
+                    try {
+                        val fit = client.downloadFitBytes(activity.externalId)
+                        keepRawFile(activity, RawFormat.FIT, fit)
+                        if (!activity.hasTrack) {
+                            save(parseRawFile(activity.id, RawFile(RawFormat.FIT, fit)).keeping(activity))
+                        }
+                    } catch (err: CancellationException) {
+                        throw err
+                    } catch (err: GarminApiException) {
+                        if (err.isAuthFailure || err.httpCode == 429) throw err
+                        warnings += "${activity.name}: ${err.message}"
+                    } catch (err: Exception) {
+                        warnings += "${activity.name}: ${err.message ?: err.javaClass.simpleName}"
+                    }
+                    done++
+                    delay(FIT_DOWNLOAD_PAUSE_MILLIS)
+                }
+            } catch (err: GarminApiException) {
+                if (err.httpCode != 429) throw err
+                throw IllegalStateException(
+                    "Garmin is still rate-limiting. Went through $done of ${missing.size} activities; " +
+                        "tap Download missing FIT files again later for the rest.",
+                    err,
+                )
+            }
+            val fetched = done - warnings.size
+            progress(
+                GarminSyncProgress(
+                    running = false,
+                    message = "Downloaded $fetched FIT ${if (fetched == 1) "file" else "files"}",
+                    current = done,
+                    total = missing.size,
+                    warnings = warnings,
+                ),
+            )
+        } finally {
+            activeSyncClient = null
+        }
+    }
+
+    /**
+     * Puts a plain copy of every stored original file that the shared folder lacks into it, and
+     * clears files a cancelled copy left half written. Returns how many files were copied.
+     */
+    suspend fun copyRawFilesToFolder(progress: (done: Int, total: Int) -> Unit = { _, _ -> }): Int =
+        withContext(Dispatchers.IO) {
+            val folder = rawFolder() ?: error("Choose a folder first")
+            val present = folder.list()
+            present.filterKeys { it.endsWith(PARTIAL_SUFFIX) }.values.forEach { runCatching { folder.delete(it.id) } }
+            val inFolder = present.mapNotNullTo(HashSet()) { (name, file) -> folderActivityId(name, file) }
+            val todo = rawStore.ids().filter { it !in inFolder }.mapNotNull { id ->
+                val activity = db.activities().byId(id)?.toModel() ?: return@mapNotNull null
+                val format = rawStore.format(id) ?: return@mapNotNull null
+                activity to format
+            }
+            todo.forEachIndexed { i, (activity, format) ->
+                ensureActive()
+                progress(i, todo.size)
+                val raw = rawStore.read(activity.id) ?: return@forEachIndexed
+                folder.write(mirrorFileName(activity.id, activity.startTimeMillis, format), raw.bytes)
+            }
+            _rawFolderProblem.value = null
+            todo.size
+        }
+
+    /**
+     * Brings files from the shared folder into the app: a file named for an activity (see
+     * [mirrorFileName]) becomes its stored original, and an activity that is missing, or stored
+     * without a track, is parsed from it. Any other FIT, GPX or TCX file is imported as a new
+     * activity. Activities in the trash, and ones already holding their file and a track, are
+     * skipped.
+     */
+    suspend fun importRawFilesFromFolder(progress: (done: Int, total: Int) -> Unit = { _, _ -> }): FolderImport =
+        withContext(Dispatchers.IO) {
+            val folder = rawFolder() ?: error("Choose a folder first")
+            val files = folder.list().filterKeys { name ->
+                !name.endsWith(PARTIAL_SUFFIX) && RawFormat.fromExtension(name.substringAfterLast('.', "")) != null
+            }.toSortedMap()
+            val deleted = db.activities().deletedIds().toHashSet()
+            val counts = IntArray(FolderOutcome.entries.size)
+            val failed = mutableListOf<String>()
+            files.entries.forEachIndexed { i, (name, file) ->
+                ensureActive()
+                progress(i, files.size)
+                try {
+                    counts[importFolderFile(folder, name, file, deleted).ordinal]++
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    failed += "$name: ${err.message ?: err.javaClass.simpleName}"
+                }
+            }
+            FolderImport(
+                restored = counts[FolderOutcome.RESTORED.ordinal],
+                added = counts[FolderOutcome.ADDED.ordinal],
+                skipped = counts[FolderOutcome.SKIPPED.ordinal],
+                failed = failed,
+            )
+        }
+
+    private suspend fun importFolderFile(
+        folder: RawFolder,
+        name: String,
+        file: FolderFile,
+        deleted: Set<String>,
+    ): FolderOutcome {
+        val knownId = folderActivityId(name, file)
+        if (knownId != null && alreadyComplete(knownId, deleted)) return FolderOutcome.SKIPPED
+        val bytes = folder.read(file.id)
+        val format = rawFormatOf(bytes, name) ?: return FolderOutcome.SKIPPED
+        val id = knownId ?: ActivityFileParser.idFor(name, bytes)
+        if (alreadyComplete(id, deleted)) return FolderOutcome.SKIPPED
+        val existing = db.activities().byId(id)?.toModel()
+        val raw = RawFile(format, bytes)
+        storeRawFile(id, format, bytes)
+        // A name Overprint gave the file says nothing about the activity; one a person gave may.
+        val givenName = name.takeIf { activityIdFromMirrorName(name) == null }
+        return when {
+            existing == null -> {
+                save(parseRawFile(id, raw, givenName))
+                FolderOutcome.ADDED
+            }
+            !existing.hasTrack -> {
+                save(parseRawFile(id, raw, givenName).keeping(existing))
+                FolderOutcome.RESTORED
+            }
+            else -> FolderOutcome.RESTORED
+        }
+    }
+
+    /** Whether [id] needs nothing from the folder: in the trash, or stored with its file and a track. */
+    private suspend fun alreadyComplete(id: String, deleted: Set<String>): Boolean {
+        if (id in deleted) return true
+        val existing = db.activities().byId(id) ?: return false
+        return existing.hasTrack && rawStore.has(id)
+    }
+
+    /**
+     * The activity a folder file belongs to: from the name Overprint gave it, or for a file put
+     * there by hand, the id importing it gives (which needs only its name and size).
+     */
+    private fun folderActivityId(name: String, file: FolderFile): String? =
+        activityIdFromMirrorName(name) ?: file.size.takeIf { it >= 0 }?.let { ActivityFileParser.idFor(name, it) }
+
+    private suspend fun rawFolder(): RawFolder? {
+        val uri = settings.settings.first().rawFolderUri
+        return if (uri.isBlank()) null else openRawFolder(uri)
+    }
+
+    /**
+     * Stores [bytes] as [activity]'s original file and puts a plain copy in the shared folder, if
+     * one is chosen. A failed folder copy is reported in [rawFolderProblem], not thrown: the
+     * activity and its stored file are fine, and Settings can copy the rest later.
+     */
+    private suspend fun keepRawFile(activity: Activity, format: RawFormat, bytes: ByteArray) = withContext(Dispatchers.IO) {
+        storeRawFile(activity.id, format, bytes)
+        try {
+            val folder = rawFolder() ?: return@withContext
+            val name = mirrorFileName(activity.id, activity.startTimeMillis, format)
+            folder.write(name, bytes, existingId = folder.list()[name]?.id)
+            _rawFolderProblem.value = null
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Exception) {
+            _rawFolderProblem.value =
+                "Could not copy ${activity.name} to the folder: ${err.message ?: err.javaClass.simpleName}"
+        }
+    }
+
+    /**
+     * Parses a stored or folder file as [activityId]. [fileName] is a name the person gave the
+     * file, which then names the activity; without one the file's content names it.
+     */
+    private suspend fun parseRawFile(activityId: String, raw: RawFile, fileName: String? = null): ActivityDetail =
+        withContext(Dispatchers.IO) {
+            val externalId = garminExternalId(activityId)
+            if (externalId != null && raw.format == RawFormat.FIT) {
+                garminDetailFromFit(raw.bytes, externalId)
+            } else {
+                ActivityFileParser.parse(
+                    raw.bytes,
+                    fileName ?: "activity.${raw.format.extension}",
+                    activityId,
+                    nameFromFile = fileName != null,
+                )
+            }
+        }
 
     private suspend fun garminClientFor(
         id: String,
@@ -872,7 +1166,12 @@ class ActivityRepository(
     private suspend fun mergeListExtras(summary: Activity) {
         val existing = db.activities().byId(summary.id) ?: return
         if (existing.deleted) return
-        db.activities().upsert(existing.toModel().withListExtras(summary).toEntity())
+        val merged = existing.toModel().withListExtras(summary)
+        // Restored from a folder file, it carries the parser's placeholder until the list names it.
+        val named = if (merged.name == garminPlaceholderName(merged.externalId)) {
+            merged.copy(name = summary.name, location = merged.location ?: summary.location)
+        } else merged
+        db.activities().upsert(named.toEntity())
     }
 
     suspend fun save(detail: ActivityDetail) {
@@ -901,12 +1200,46 @@ class ActivityRepository(
     }
 
     suspend fun delete(id: String) {
+        withContext(Dispatchers.IO) { rawStore.delete(id) }
+        _rawFileChanges.update { it + 1 }
         db.tracks().deleteFor(id)
         db.laps().deleteFor(id)
         db.splits().deleteFor(id)
         db.devices().deleteFor(id)
         db.activities().delete(id)
     }
+}
+
+/** Pause between FIT downloads in Download missing FIT files, to stay under Garmin's rate limit. */
+private const val FIT_DOWNLOAD_PAUSE_MILLIS = 1_000L
+
+data class RawFilesSummary(val stored: Int, val garminMissing: Int)
+
+/** What Import from folder did: files that completed an activity, new activities, and files left alone. */
+data class FolderImport(val restored: Int, val added: Int, val skipped: Int, val failed: List<String>)
+
+private enum class FolderOutcome { RESTORED, ADDED, SKIPPED }
+
+/**
+ * A freshly parsed copy of [existing], for storing over it: the parsed track, laps, splits and
+ * numbers, with the stored id, source, name, location and notes.
+ */
+private fun ActivityDetail.keeping(existing: Activity): ActivityDetail {
+    val id = existing.id
+    return ActivityDetail(
+        activity = activity.withListExtras(existing).copy(
+            id = id,
+            externalId = existing.externalId,
+            source = existing.source,
+            name = existing.name,
+            location = existing.location ?: activity.location,
+            notes = existing.notes,
+        ),
+        track = track.map { it.copy(activityId = id) },
+        laps = laps.map { it.copy(activityId = id) },
+        splits = splits.map { it.copy(activityId = id) },
+        devices = devices.map { it.copy(activityId = id) },
+    )
 }
 
 private fun downsample(points: List<GeoPoint>, maxPoints: Int): List<GeoPoint> {

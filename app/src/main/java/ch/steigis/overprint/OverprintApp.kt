@@ -1,6 +1,7 @@
 package ch.steigis.overprint
 
 import android.app.Application
+import androidx.core.net.toUri
 import androidx.room.Room
 import ch.steigis.overprint.data.backup.BackupManager
 import ch.steigis.overprint.data.local.AppDatabase
@@ -20,6 +21,8 @@ import ch.steigis.overprint.data.local.MIGRATION_12_13
 import ch.steigis.overprint.data.local.MIGRATION_13_14
 import ch.steigis.overprint.data.local.MIGRATION_14_15
 import ch.steigis.overprint.data.prefs.SettingsStore
+import ch.steigis.overprint.data.raw.RawFileStore
+import ch.steigis.overprint.data.raw.SafRawFolder
 import ch.steigis.overprint.data.repo.ActivityRepository
 
 class OverprintApp : Application() {
@@ -46,11 +49,19 @@ class OverprintApp : Application() {
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
         settings = SettingsStore(this)
-        repository = ActivityRepository(database, settings)
+        repository = ActivityRepository(
+            database,
+            settings,
+            RawFileStore(java.io.File(filesDir, RAW_FILES_DIR)),
+            openRawFolder = { uri -> SafRawFolder(this, uri.toUri()) },
+        )
         backups = BackupManager(this, database, settings)
     }
 
     companion object {
+        /** Under filesDir: the original activity files, gzipped. Never part of a backup. */
+        const val RAW_FILES_DIR = "raw"
+
         lateinit var instance: OverprintApp
             private set
     }

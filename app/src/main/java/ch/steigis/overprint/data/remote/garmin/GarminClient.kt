@@ -668,19 +668,6 @@ class GarminClient {
         } else bytes
     }
 
-    suspend fun downloadFit(externalId: String): ActivityDetail = withContext(Dispatchers.IO) {
-        val fit = downloadFitBytes(externalId)
-        FitParser.parse(fit, "garmin-$externalId", "Garmin $externalId").let { detail ->
-            detail.copy(
-                activity = detail.activity.copy(
-                    source = DataSource.GARMIN,
-                    externalId = externalId,
-                    id = "garmin-$externalId",
-                ),
-            )
-        }
-    }
-
     private fun listDiagnostic(body: String, parsedCount: Int): String {
         val keys = runCatching {
             val root = json.parseToJsonElement(body)
@@ -940,10 +927,22 @@ class GarminClient {
         expectJson = true,
     ).toString(Charsets.UTF_8)
 
-    private fun getBytes(url: String): ByteArray = execute(
-        Request.Builder().url(url).get().jsonHeaders().build(),
-        expectJson = false,
-    )
+    private fun getBytes(url: String): ByteArray {
+        val req = Request.Builder().url(url).get().jsonHeaders().build()
+        var waits = 0
+        while (true) {
+            try {
+                return execute(req, expectJson = false)
+            } catch (err: GarminApiException) {
+                val backoff = rateLimitBackoff
+                if (err.httpCode != 429 || backoff == null || waits >= backoff.maxWaits) throw err
+                waits++
+                val seconds = rateLimitWaitSeconds(null, waits)
+                backoff.onWait(seconds, waits, backoff.maxWaits)
+                pause(seconds * 1000L)
+            }
+        }
+    }
 
     private fun Request.Builder.htmlHeaders(): Request.Builder =
         header("nk", "NT")
@@ -1142,3 +1141,18 @@ class GarminClient {
         )
     }
 }
+
+/** The name a Garmin activity has until the activity list gives it the real one. */
+fun garminPlaceholderName(externalId: String) = "Garmin $externalId"
+
+/** A Garmin activity's FIT file, parsed as the activity `garmin-<externalId>`. */
+fun garminDetailFromFit(fit: ByteArray, externalId: String): ActivityDetail =
+    FitParser.parse(fit, "garmin-$externalId", garminPlaceholderName(externalId)).let { detail ->
+        detail.copy(
+            activity = detail.activity.copy(
+                source = DataSource.GARMIN,
+                externalId = externalId,
+                id = "garmin-$externalId",
+            ),
+        )
+    }

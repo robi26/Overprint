@@ -214,22 +214,37 @@ object TcxParser {
 }
 
 object ActivityFileParser {
-    fun parse(bytes: ByteArray, fileName: String): ActivityDetail {
-        val id = "file-${fileName.hashCode()}-${bytes.size}"
+    /** The activity id an imported file gets: the same file imported again replaces it. */
+    fun idFor(fileName: String, bytes: ByteArray): String = idFor(fileName, bytes.size.toLong())
+
+    fun idFor(fileName: String, size: Long): String = "file-${fileName.hashCode()}-$size"
+
+    /**
+     * Parses an imported file. [nameFromFile] false names the activity from its content (or its
+     * sport and date) instead of the file name, for files whose name says nothing about it.
+     */
+    fun parse(
+        bytes: ByteArray,
+        fileName: String,
+        id: String = idFor(fileName, bytes),
+        nameFromFile: Boolean = true,
+    ): ActivityDetail {
         val lower = fileName.lowercase()
+        val base = fileName.substringBeforeLast('.').takeIf { nameFromFile }
+        val whole = fileName.takeIf { nameFromFile }
         return when {
             lower.endsWith(".fit") || (bytes.size > 8 && bytes.copyOfRange(8, 12).toString(Charsets.US_ASCII) == ".FIT") ->
-                FitParser.parse(bytes, id, fileName.substringBeforeLast('.'))
-            lower.endsWith(".gpx") -> GpxParser.parse(bytes.inputStream(), id, fileName.substringBeforeLast('.'))
-            lower.endsWith(".tcx") -> TcxParser.parse(bytes.inputStream(), id, fileName.substringBeforeLast('.'))
+                FitParser.parse(bytes, id, base)
+            lower.endsWith(".gpx") -> GpxParser.parse(bytes.inputStream(), id, base)
+            lower.endsWith(".tcx") -> TcxParser.parse(bytes.inputStream(), id, base)
             bytes.size > 8 && bytes.copyOfRange(8, 12).contentEquals(".FIT".toByteArray()) ->
-                FitParser.parse(bytes, id, fileName)
+                FitParser.parse(bytes, id, whole)
             else -> {
                 val text = runCatching { bytes.toString(Charsets.UTF_8).take(80) }.getOrNull().orEmpty()
                 when {
-                    text.contains("<gpx") -> GpxParser.parse(bytes.inputStream(), id, fileName)
-                    text.contains("<TrainingCenterDatabase") -> TcxParser.parse(bytes.inputStream(), id, fileName)
-                    else -> FitParser.parse(bytes, id, fileName)
+                    text.contains("<gpx") -> GpxParser.parse(bytes.inputStream(), id, whole)
+                    text.contains("<TrainingCenterDatabase") -> TcxParser.parse(bytes.inputStream(), id, whole)
+                    else -> FitParser.parse(bytes, id, whole)
                 }
             }
         }

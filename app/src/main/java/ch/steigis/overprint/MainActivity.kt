@@ -59,6 +59,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import ch.steigis.overprint.data.raw.RawFormat
 import ch.steigis.overprint.data.backup.BackupFormat
 import ch.steigis.overprint.data.backup.StagedBackup
 import ch.steigis.overprint.data.remote.garmin.healthDaysGarminCutShort
@@ -146,7 +147,10 @@ private fun OverprintNav(
     val fitSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val id = fitExportId
         fitExportId = null
-        if (uri != null && id != null) viewModel.exportFit(id, uri)
+        if (uri != null && id != null) viewModel.exportOriginalFile(id, uri)
+    }
+    val rawFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) viewModel.setRawFolder(uri)
     }
     val backupSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(BackupFormat.MIME_TYPE)) { uri ->
         if (uri != null) viewModel.exportBackup(uri)
@@ -225,24 +229,26 @@ private fun OverprintNav(
                                     Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
                                 }
                                 DropdownMenu(expanded = detailMenu, onDismissRequest = { detailMenu = false }) {
-                                    if (fromGarmin) {
+                                    // With the original file stored, both work without Garmin.
+                                    val rawFormat = state.selectedRawFormat
+                                    if (rawFormat != null || fromGarmin) {
                                         DropdownMenuItem(
-                                            text = { Text("Re-sync from Garmin") },
+                                            text = { Text(if (rawFormat != null) "Read file again" else "Re-sync from Garmin") },
                                             leadingIcon = { Icon(Icons.Outlined.Sync, contentDescription = null) },
                                             enabled = !state.garminSync.running,
                                             onClick = {
                                                 detailMenu = false
-                                                viewModel.resyncActivity(selected.id)
+                                                viewModel.rereadActivity(selected.id)
                                             },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Download FIT file") },
+                                            text = { Text(if (rawFormat != null) "Save original file" else "Download FIT file") },
                                             leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
                                             enabled = !state.garminSync.running,
                                             onClick = {
                                                 detailMenu = false
                                                 fitExportId = selected.id
-                                                fitSaver.launch(fitFileName(selected))
+                                                fitSaver.launch(originalFileName(selected, rawFormat ?: RawFormat.FIT))
                                             },
                                         )
                                     }
@@ -469,6 +475,13 @@ private fun OverprintNav(
                         healthDaysGarminCutShort(state.healthDayStatus.values, LocalDate.now()).size
                     },
                     onRefreshIncompleteHealth = viewModel::refreshIncompleteHealthDays,
+                    rawFiles = state.rawFiles,
+                    onChooseRawFolder = { rawFolderPicker.launch(null) },
+                    onClearRawFolder = viewModel::clearRawFolder,
+                    onCopyRawFiles = viewModel::copyRawFilesToFolder,
+                    onImportRawFiles = viewModel::importRawFilesFromFolder,
+                    onCancelRawTask = viewModel::cancelRawFolderTask,
+                    onDownloadMissingFit = viewModel::downloadMissingFitFiles,
                 )
             }
             composable("detail") {
@@ -522,12 +535,12 @@ private fun KeepAwakeWhileSyncing(enabled: Boolean) {
 }
 
 /** "Morning Run 2026-09-28.fit", without characters file systems reject. */
-private fun fitFileName(activity: ch.steigis.overprint.domain.model.Activity): String {
+private fun originalFileName(activity: ch.steigis.overprint.domain.model.Activity, format: RawFormat): String {
     val date = java.time.Instant.ofEpochMilli(activity.startTimeMillis)
         .atZone(java.time.ZoneId.systemDefault())
         .toLocalDate()
     val name = activity.name.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim().ifEmpty { "Activity" }
-    return "$name $date.fit"
+    return "$name $date.${format.extension}"
 }
 
 /** What a restore brings in and what it replaces, for the confirm dialog. */

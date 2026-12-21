@@ -3,7 +3,10 @@
   Android 11 and below. Activity data may be backed up; the DataStore file holding the
   Garmin secrets may not. The Keystore key never leaves the device, so a restored copy
   would be undecryptable anyway - this keeps the ciphertext itself off Google's servers.
+  The original activity files (raw/) can run to hundreds of MB, past the 25 MB cloud quota,
+  which would stop the whole backup; a shared folder (Settings → Original files) keeps them.
 -->
 <full-backup-content>
     <exclude domain="file" path="datastore/" />
+    <exclude domain="file" path="raw/" />
 </full-backup-content>

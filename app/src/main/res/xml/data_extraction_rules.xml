@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12 and above; see backup_rules.xml for the older equivalent. -->
+<!--
+  Android 12 and above; see backup_rules.xml for the older equivalent. A transfer to a new
+  phone may carry the original activity files (raw/); the cloud backup's quota is too small.
+-->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore/" />
+        <exclude domain="file" path="raw/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/" />

@@ -2,6 +2,7 @@ package ch.steigis.overprint
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.lifecycle.ViewModel
@@ -17,6 +18,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -27,11 +30,15 @@ import ch.steigis.overprint.data.backup.BackupManager
 import ch.steigis.overprint.data.backup.StagedBackup
 import ch.steigis.overprint.data.prefs.AppSettings
 import ch.steigis.overprint.data.prefs.SettingsStore
+import ch.steigis.overprint.data.raw.RawFormat
+import ch.steigis.overprint.data.raw.SafRawFolder
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
 import ch.steigis.overprint.data.remote.garmin.HEALTH_RELOAD_POLL_DELAYS_MILLIS
 import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
 import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.repo.ActivityRepository
+import ch.steigis.overprint.data.repo.FolderImport
+import ch.steigis.overprint.data.repo.RawFilesSummary
 import ch.steigis.overprint.domain.format.Formatters
 import ch.steigis.overprint.domain.model.Activity
 import ch.steigis.overprint.domain.model.ActivityDetail
@@ -58,6 +65,8 @@ data class UiState(
     val garminSync: GarminSyncProgress = GarminSyncProgress(),
     val status: String? = null,
     val selected: ActivityDetail? = null,
+    /** The open activity's stored original file's format, or null when none is stored. */
+    val selectedRawFormat: RawFormat? = null,
     val calYear: Int = Calendar.getInstance().get(Calendar.YEAR),
     val calMonth: Int = Calendar.getInstance().get(Calendar.MONTH),
     val calDay: Int? = Calendar.getInstance().get(Calendar.DAY_OF_MONTH),
@@ -79,6 +88,20 @@ data class UiState(
     val healthReloadStatus: String? = null,
     val actionError: ActionError? = null,
     val backup: BackupState = BackupState(),
+    val rawFiles: RawFilesState = RawFilesState(),
+)
+
+/**
+ * Original activity files and the shared folder that gets a copy of each. [folderName] is null
+ * when no folder is chosen; [folderAccess] is false when Android no longer lets the app in.
+ */
+data class RawFilesState(
+    val summary: RawFilesSummary = RawFilesSummary(0, 0),
+    val folderName: String? = null,
+    val folderAccess: Boolean = true,
+    val running: Boolean = false,
+    val message: String = "",
+    val problem: String? = null,
 )
 
 /** Backup export and restore. [staged] is a checked backup waiting for the person to confirm. */
@@ -110,6 +133,7 @@ class AppViewModel(
     private val seriesFetchedDates = mutableSetOf<String>()
     private val summaryFetchedDates = mutableSetOf<String>()
     private val healthSummaryMutex = Mutex()
+    private var rawFolderJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -128,6 +152,26 @@ class AppViewModel(
         viewModelScope.launch {
             settingsStore.settings.collect { s ->
                 _state.update { it.copy(settings = s, fmt = Formatters(s.metric)) }
+            }
+        }
+        viewModelScope.launch {
+            combine(repo.activities, repo.rawFileChanges) { _, _ -> }.collectLatest {
+                val summary = runCatching { repo.rawFilesSummary() }.getOrNull() ?: return@collectLatest
+                _state.update { it.copy(rawFiles = it.rawFiles.copy(summary = summary)) }
+            }
+        }
+        viewModelScope.launch {
+            repo.rawFolderProblem.collect { problem ->
+                _state.update { it.copy(rawFiles = it.rawFiles.copy(problem = problem)) }
+            }
+        }
+        viewModelScope.launch {
+            var lastUri: String? = null
+            settingsStore.settings.collect { s ->
+                if (s.rawFolderUri == lastUri) return@collect
+                lastUri = s.rawFolderUri
+                val (name, access) = withContext(Dispatchers.IO) { describeFolder(s.rawFolderUri) }
+                _state.update { it.copy(rawFiles = it.rawFiles.copy(folderName = name, folderAccess = access)) }
             }
         }
         viewModelScope.launch {
@@ -195,7 +239,9 @@ class AppViewModel(
 
     fun open(activity: Activity) {
         viewModelScope.launch {
-            _state.update { it.copy(selected = repo.get(activity.id)) }
+            val detail = repo.get(activity.id)
+            val format = repo.rawFileFormat(activity.id)
+            _state.update { it.copy(selected = detail, selectedRawFormat = format) }
         }
     }
 
@@ -210,39 +256,157 @@ class AppViewModel(
         }
     }
 
-    /** Downloads the open activity from Garmin again; the detail refreshes when it is stored. */
-    fun resyncActivity(id: String) {
-        runGarminAction("Re-sync failed", "Re-syncing activity…", "Re-sync cancelled") {
-            val detail = repo.resyncGarminActivity(id) { update -> _state.update { it.copy(garminSync = update) } }
+    /**
+     * Reads the open activity's original file again (downloading it from Garmin first when it is
+     * not stored); the detail refreshes when it is stored.
+     */
+    fun rereadActivity(id: String) {
+        val local = _state.value.selectedRawFormat != null
+        runGarminAction("Reading the file failed", "Reading activity file…", "Cancelled", keepAwake = !local) {
+            val detail = repo.rereadActivity(id) { update -> _state.update { it.copy(garminSync = update) } }
+            val format = repo.rawFileFormat(id)
             _state.update { st ->
+                val open = st.selected?.activity?.id == id
                 st.copy(
-                    selected = if (st.selected?.activity?.id == id) detail else st.selected,
-                    status = "Re-synced ${detail.activity.name}",
+                    selected = if (open) detail else st.selected,
+                    selectedRawFormat = if (open) format else st.selectedRawFormat,
+                    status = "Read ${detail.activity.name} again",
                 )
             }
         }
     }
 
-    /** Fetches the activity's original FIT file from Garmin and writes it to [target]. */
-    fun exportFit(id: String, target: Uri) {
+    /** Writes the activity's original file to [target]: the stored copy, or downloaded from Garmin. */
+    fun exportOriginalFile(id: String, target: Uri) {
         val app = OverprintApp.instance
-        runGarminAction("Download failed", "Downloading FIT file…", "FIT download cancelled", onFailure = {
+        val local = _state.value.selectedRawFormat != null
+        runGarminAction("Saving the file failed", "Getting the original file…", "Cancelled", keepAwake = !local, onFailure = {
             runCatching { DocumentsContract.deleteDocument(app.contentResolver, target) }
         }) {
-            val bytes = repo.garminFitFile(id) { update -> _state.update { it.copy(garminSync = update) } }
+            val raw = repo.originalFile(id) { update -> _state.update { it.copy(garminSync = update) } }
             withContext(Dispatchers.IO) {
-                app.contentResolver.openOutputStream(target)?.use { it.write(bytes) }
+                app.contentResolver.openOutputStream(target)?.use { it.write(raw.bytes) }
                     ?: error("Could not open the chosen file")
             }
-            Toast.makeText(app, "FIT file saved", Toast.LENGTH_SHORT).show()
+            _state.update { st -> if (st.selected?.activity?.id == id) st.copy(selectedRawFormat = raw.format) else st }
+            Toast.makeText(app, "File saved", Toast.LENGTH_SHORT).show()
         }
     }
 
-    /** Runs a Garmin request for the open activity in the shared sync slot, so a full sync can't overlap. */
+    /**
+     * Settings → Original files → Choose folder: keeps access to [tree] across restarts, lets go
+     * of the folder chosen before, and copies every stored file there.
+     */
+    fun setRawFolder(tree: Uri) {
+        val app = OverprintApp.instance
+        viewModelScope.launch {
+            val previous = _state.value.settings.rawFolderUri
+            val granted = runCatching {
+                app.contentResolver.takePersistableUriPermission(tree, SafRawFolder.PERMISSION_FLAGS)
+            }.isSuccess
+            if (!granted) {
+                _state.update { it.copy(rawFiles = it.rawFiles.copy(message = "Android did not allow access to that folder.")) }
+                return@launch
+            }
+            if (previous.isNotBlank() && previous != tree.toString()) releaseFolder(previous)
+            settingsStore.update { it.copy(rawFolderUri = tree.toString()) }
+            copyRawFilesToFolder()
+        }
+    }
+
+    /** Stops copying original files to the folder. The files already there stay. */
+    fun clearRawFolder() {
+        rawFolderJob?.cancel()
+        viewModelScope.launch {
+            val previous = _state.value.settings.rawFolderUri
+            settingsStore.update { it.copy(rawFolderUri = "") }
+            if (previous.isNotBlank()) releaseFolder(previous)
+            _state.update { it.copy(rawFiles = it.rawFiles.copy(message = "", problem = null)) }
+        }
+    }
+
+    /** Copies every stored original file the folder lacks into it. */
+    fun copyRawFilesToFolder() {
+        runFolderTask("Copying files to the folder…") { report ->
+            val copied = repo.copyRawFilesToFolder(report)
+            when (copied) {
+                0 -> "The folder already has every original file."
+                1 -> "Copied 1 file to the folder."
+                else -> "Copied $copied files to the folder."
+            }
+        }
+    }
+
+    /** Brings original files from the folder into the app, adding activities it does not have. */
+    fun importRawFilesFromFolder() {
+        runFolderTask("Reading files from the folder…") { report ->
+            folderImportMessage(repo.importRawFilesFromFolder(report))
+        }
+    }
+
+    fun cancelRawFolderTask() {
+        rawFolderJob?.cancel()
+    }
+
+    /** Settings → Download missing FIT files: fetches the FIT file of each Garmin activity without one. */
+    fun downloadMissingFitFiles() {
+        if (_state.value.rawFiles.running) return
+        launchGarmin {
+            runHealthTask(
+                failureMessage = "Download failed",
+                startMessage = "Looking for activities without a FIT file…",
+                cancelledMessage = "Download cancelled",
+            ) { report ->
+                repo.downloadMissingFitFiles(report)
+            }
+        }
+    }
+
+    private fun runFolderTask(startMessage: String, block: suspend (report: (Int, Int) -> Unit) -> String) {
+        if (_state.value.rawFiles.running || _state.value.garminSync.running) return
+        _state.update { it.copy(rawFiles = it.rawFiles.copy(running = true, message = startMessage)) }
+        rawFolderJob = viewModelScope.launch {
+            val message = try {
+                block { done, total ->
+                    _state.update { it.copy(rawFiles = it.rawFiles.copy(message = "$startMessage $done / $total")) }
+                }
+            } catch (err: CancellationException) {
+                withContext(NonCancellable) {
+                    _state.update { it.copy(rawFiles = it.rawFiles.copy(running = false, message = "Cancelled")) }
+                }
+                throw err
+            } catch (err: Exception) {
+                err.message ?: "The folder could not be used"
+            }
+            _state.update { it.copy(rawFiles = it.rawFiles.copy(running = false, message = message)) }
+        }
+    }
+
+    private fun releaseFolder(uri: String) {
+        runCatching {
+            OverprintApp.instance.contentResolver.releasePersistableUriPermission(uri.toUri(), SafRawFolder.PERMISSION_FLAGS)
+        }
+    }
+
+    /** The chosen folder's name and whether the app may still use it; no name when none is chosen. */
+    private fun describeFolder(uri: String): Pair<String?, Boolean> {
+        if (uri.isBlank()) return null to true
+        val app = OverprintApp.instance
+        val tree = uri.toUri()
+        if (!SafRawFolder.hasAccess(app, tree)) return (tree.lastPathSegment ?: uri) to false
+        val name = runCatching { SafRawFolder(app, tree).displayName() }.getOrNull()
+        return (name ?: tree.lastPathSegment ?: uri) to true
+    }
+
+    /**
+     * Runs a Garmin request for the open activity in the shared sync slot, so a full sync can't
+     * overlap. [keepAwake] false skips the wake lock and its service, for work done on the phone.
+     */
     private fun runGarminAction(
         failureTitle: String,
         startMessage: String,
         cancelledMessage: String,
+        keepAwake: Boolean = true,
         onFailure: suspend () -> Unit = {},
         block: suspend () -> Unit,
     ) {
@@ -252,7 +416,7 @@ class AppViewModel(
             it.copy(actionError = null, garminSync = GarminSyncProgress(running = true, message = startMessage))
         }
         garminJob = viewModelScope.launch {
-            syncWakeLock.acquire()
+            if (keepAwake) syncWakeLock.acquire()
             var cancelled = false
             try {
                 runCatching { block() }.onFailure { err ->
@@ -267,7 +431,7 @@ class AppViewModel(
                     _state.update { it.copy(actionError = ActionError(failureTitle, err.message ?: failureTitle)) }
                 }
             } finally {
-                syncWakeLock.release()
+                if (keepAwake) syncWakeLock.release()
                 // The detail screen shows no progress row, so a cancel is also confirmed with a toast.
                 if (cancelled) Toast.makeText(OverprintApp.instance, cancelledMessage, Toast.LENGTH_SHORT).show()
                 _state.update {
@@ -819,6 +983,16 @@ class AppViewModel(
     fun setFtp(raw: String) {
         val v = raw.toDoubleOrNull() ?: return
         viewModelScope.launch { settingsStore.update { it.copy(ftpWatts = v) } }
+    }
+
+    private fun folderImportMessage(result: FolderImport): String {
+        val parts = buildList {
+            if (result.added > 0) add("added ${result.added} ${if (result.added == 1) "activity" else "activities"}")
+            if (result.restored > 0) add("stored ${result.restored} original ${if (result.restored == 1) "file" else "files"}")
+            if (result.skipped > 0) add("${result.skipped} already up to date")
+            if (result.failed.isNotEmpty()) add("${result.failed.size} could not be read (${result.failed.first()})")
+        }
+        return if (parts.isEmpty()) "The folder has no activity files." else "From the folder: ${parts.joinToString(", ")}."
     }
 
     private fun UiState.withFilter(): UiState {
