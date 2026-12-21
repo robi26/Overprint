@@ -9,6 +9,10 @@ import ch.steigis.overprint.data.raw.activityIdFromMirrorName
 import ch.steigis.overprint.data.raw.garminExternalId
 import ch.steigis.overprint.data.raw.mirrorFileName
 import ch.steigis.overprint.data.raw.rawFormatOf
+import ch.steigis.overprint.data.repo.sameActivity
+import ch.steigis.overprint.domain.model.Activity
+import ch.steigis.overprint.domain.model.ActivityType
+import ch.steigis.overprint.domain.model.DataSource
 import ch.steigis.overprint.ui.settings.originalFilesSummary
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -65,8 +69,9 @@ class RawFilesTest {
         assertEquals(emptySet<String>(), store.ids())
     }
 
-    @Test fun negativeHashIdsSurviveTheRoundTrip() {
-        val id = ActivityFileParser.idFor("Morning run.fit", fit)
+    @Test fun legacyNameHashIdsSurviveTheRoundTrip() {
+        // Files imported before content ids kept ids like this one, with a negative hash.
+        val id = "file--1550548283-11273"
         val store = RawFileStore(tmp.root)
         store.write(id, RawFormat.FIT, fit)
         assertEquals(setOf(id), store.ids())
@@ -119,9 +124,52 @@ class RawFilesTest {
         assertNull(garminExternalId("garmin-"))
     }
 
-    @Test fun idBySizeMatchesIdByBytes() {
-        assertEquals(ActivityFileParser.idFor("a.fit", fit), ActivityFileParser.idFor("a.fit", fit.size.toLong()))
+    @Test fun importIdComesFromContentNotName() {
+        val id = ActivityFileParser.idFor(fit)
+        assertTrue(id, id.matches(Regex("file-[0-9a-f]{16}")))
+        assertEquals(id, ActivityFileParser.idFor(fit.copyOf()))
+        assertEquals(id, ActivityFileParser.parse(fit.copyOf(), "msf:31").activity.id)
+        assertEquals(id, ActivityFileParser.parse(fit.copyOf(), "Morning run.fit").activity.id)
+        assertFalse(id == ActivityFileParser.idFor(fit + byteArrayOf(0)))
     }
+
+    @Test fun sameActivityByStartAndDuration() {
+        val base = activity(start = 1_000_000L, seconds = 3600.0)
+        assertTrue(sameActivity(base, activity(start = 1_000_000L + 59_000, seconds = 3600.0, type = ActivityType.OTHER)))
+        assertTrue(sameActivity(base, activity(start = 1_000_000L - 30_000, seconds = 3300.0)))
+        assertFalse(sameActivity(base, activity(start = 1_000_000L + 61_000, seconds = 3600.0)))
+        assertFalse(sameActivity(base, activity(start = 1_000_000L, seconds = 1800.0)))
+        // Short activities: two minutes either way still count as the same.
+        assertTrue(sameActivity(activity(0L, 300.0), activity(0L, 400.0)))
+        assertFalse(sameActivity(activity(0L, 300.0), activity(0L, 500.0)))
+    }
+
+    private fun activity(start: Long, seconds: Double, type: ActivityType = ActivityType.RUNNING) = Activity(
+        id = "a-$start-$seconds",
+        externalId = "",
+        source = DataSource.FILE,
+        name = "Run",
+        type = type,
+        startTimeMillis = start,
+        location = null,
+        distanceMeters = 10_000.0,
+        durationSeconds = seconds,
+        movingSeconds = seconds,
+        elevationGainMeters = null,
+        calories = null,
+        avgHeartRate = null,
+        maxHeartRate = null,
+        avgSpeedMps = null,
+        maxSpeedMps = null,
+        avgCadence = null,
+        avgPower = null,
+        maxPower = null,
+        avgGrade = null,
+        startLatitude = null,
+        startLongitude = null,
+        deviceName = null,
+        hasTrack = true,
+    )
 
     @Test fun folderIsNeverPartOfABackup() {
         val settings = AppSettings(rawFolderUri = "content://tree/primary%3ASync")

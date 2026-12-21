@@ -1,5 +1,6 @@
 package ch.steigis.overprint.data.parse
 
+import ch.steigis.overprint.data.raw.sha256Hex
 import ch.steigis.overprint.domain.model.ActivityDetail
 import ch.steigis.overprint.domain.model.ActivityType
 import ch.steigis.overprint.domain.model.DataSource
@@ -214,10 +215,12 @@ object TcxParser {
 }
 
 object ActivityFileParser {
-    /** The activity id an imported file gets: the same file imported again replaces it. */
-    fun idFor(fileName: String, bytes: ByteArray): String = idFor(fileName, bytes.size.toLong())
-
-    fun idFor(fileName: String, size: Long): String = "file-${fileName.hashCode()}-$size"
+    /**
+     * The activity id an imported file gets, from its content: the same file has the same id
+     * whatever it is called or which folder it comes from. (Files imported before were
+     * `file-<name hash>-<size>`; they keep those ids.)
+     */
+    fun idFor(bytes: ByteArray): String = "file-" + sha256Hex(bytes).take(16)
 
     /**
      * Parses an imported file. [nameFromFile] false names the activity from its content (or its
@@ -226,7 +229,7 @@ object ActivityFileParser {
     fun parse(
         bytes: ByteArray,
         fileName: String,
-        id: String = idFor(fileName, bytes),
+        id: String = idFor(bytes),
         nameFromFile: Boolean = true,
     ): ActivityDetail {
         val lower = fileName.lowercase()

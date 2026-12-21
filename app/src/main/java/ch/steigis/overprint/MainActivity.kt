@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -123,7 +124,11 @@ private fun OverprintNav(
     val context = LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "activity.fit"
+        // The name the file manager shows: the URI's last segment depends on which root the
+        // file was picked from (for example "msf:31" from Downloads).
+        val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            ?: uri.lastPathSegment?.substringAfterLast('/') ?: "activity.fit"
         context.contentResolver.openInputStream(uri)?.use { stream ->
             onImportBytes(stream.readBytes(), name)
         }

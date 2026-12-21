@@ -38,6 +38,8 @@ import ch.steigis.overprint.data.remote.garmin.healthChartsPresent
 import ch.steigis.overprint.data.remote.garmin.healthSeriesToDownload
 import ch.steigis.overprint.data.repo.ActivityRepository
 import ch.steigis.overprint.data.repo.FolderImport
+import ch.steigis.overprint.data.repo.ImportOutcome
+import ch.steigis.overprint.data.repo.ImportResult
 import ch.steigis.overprint.data.repo.RawFilesSummary
 import ch.steigis.overprint.domain.format.Formatters
 import ch.steigis.overprint.domain.model.Activity
@@ -915,8 +917,8 @@ class AppViewModel(
     fun importFile(bytes: ByteArray, name: String) {
         viewModelScope.launch {
             runCatching {
-                val act = repo.importFile(bytes, name)
-                _state.update { it.copy(status = "Imported ${act.name}") }
+                val result = repo.importFile(bytes, name)
+                _state.update { it.copy(status = importMessage(result)) }
             }.onFailure { err -> _state.update { it.copy(status = "Import failed: ${err.message}") } }
         }
     }
@@ -990,6 +992,17 @@ class AppViewModel(
     fun setFtp(raw: String) {
         val v = raw.toDoubleOrNull() ?: return
         viewModelScope.launch { settingsStore.update { it.copy(ftpWatts = v) } }
+    }
+
+    private fun importMessage(result: ImportResult): String {
+        val act = result.activity
+        val what = "${act.name} (${_state.value.fmt.date(act.startTimeMillis)})"
+        return when (result.outcome) {
+            ImportOutcome.ADDED -> "Imported ${act.name}"
+            ImportOutcome.ALREADY_THERE -> "Already there: $what. Nothing imported."
+            ImportOutcome.KEPT_AS_ORIGINAL -> "Already there: $what. Kept this file as its original."
+            ImportOutcome.IN_TRASH -> "$what is in the trash. Restore it in Settings to see it again."
+        }
     }
 
     private fun folderImportMessage(result: FolderImport): String {

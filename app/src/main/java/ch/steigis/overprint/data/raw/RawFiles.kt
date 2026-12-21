@@ -18,6 +18,10 @@ enum class RawFormat(val extension: String) {
     }
 }
 
+/** The SHA-256 of [bytes] as lowercase hex: the same file has the same hash, whatever its name. */
+fun sha256Hex(bytes: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
 /** An activity's original file as downloaded or imported. */
 class RawFile(val format: RawFormat, val bytes: ByteArray)
 

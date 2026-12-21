@@ -31,6 +31,7 @@ import ch.steigis.overprint.data.raw.activityIdFromMirrorName
 import ch.steigis.overprint.data.raw.garminExternalId
 import ch.steigis.overprint.data.raw.mirrorFileName
 import ch.steigis.overprint.data.raw.rawFormatOf
+import ch.steigis.overprint.data.raw.sha256Hex
 import ch.steigis.overprint.data.remote.garmin.GarminApiException
 import ch.steigis.overprint.data.remote.garmin.GarminClient
 import ch.steigis.overprint.data.remote.garmin.GarminSyncProgress
@@ -499,11 +500,68 @@ class ActivityRepository(
         if (query.isBlank()) db.activities().all().map { it.toModel() }
         else db.activities().search(query).map { it.toModel() }
 
-    suspend fun importFile(bytes: ByteArray, fileName: String): Activity {
-        val detail = withContext(Dispatchers.IO) { ActivityFileParser.parse(bytes, fileName) }
-        save(detail)
-        rawFormatOf(bytes, fileName)?.let { keepRawFile(detail.activity, it, bytes) }
-        return detail.activity
+    /** Settings → Import: adds the file as an activity, unless Overprint already has it (see [importBytes]). */
+    suspend fun importFile(bytes: ByteArray, fileName: String): ImportResult = importBytes(bytes, fileName)
+
+    /**
+     * Imports a file unless its activity is already there: the same file (same content, so the
+     * same id, see [ActivityFileParser.idFor]) or the same activity in another file, one that
+     * starts within a minute and lasts about as long (see [sameActivity]) — such as a FIT
+     * downloaded from Garmin Connect for an activity the sync brought in, or the GPX of a FIT.
+     * Then nothing is added; if that activity has no original file yet, this file becomes it
+     * (for a Garmin activity only a FIT, so the better file is never shadowed), and an activity
+     * stored without a track is parsed from it. [copyToFolder] false is for files that already
+     * come from the shared folder; [forcedId] is the id a folder file's name gives (see
+     * [mirrorFileName]), whose name then says nothing about the activity.
+     */
+    private suspend fun importBytes(
+        bytes: ByteArray,
+        fileName: String,
+        copyToFolder: Boolean = true,
+        forcedId: String? = null,
+    ): ImportResult {
+        val id = forcedId ?: ActivityFileParser.idFor(bytes)
+        // The same file again: nothing to parse when it is complete already.
+        db.activities().byId(id)?.toModel()?.let { same ->
+            if (same.deleted) return ImportResult(same, ImportOutcome.IN_TRASH)
+            if (same.hasTrack && rawFileFormat(same.id) != null) return ImportResult(same, ImportOutcome.ALREADY_THERE)
+        }
+        val format = rawFormatOf(bytes, fileName)
+        val detail = if (format != null) {
+            parseRawFile(id, RawFile(format, bytes), fileName.takeIf { forcedId == null })
+        } else {
+            withContext(Dispatchers.IO) { ActivityFileParser.parse(bytes, fileName, id) }
+        }
+        val same = db.activities().byId(id)?.toModel() ?: findSameActivity(detail.activity)
+        if (same == null) {
+            save(detail)
+            format?.let { storeImported(detail.activity, it, bytes, copyToFolder) }
+            return ImportResult(detail.activity, ImportOutcome.ADDED)
+        }
+        if (same.deleted) return ImportResult(same, ImportOutcome.IN_TRASH)
+        val takesFile = format != null && rawFileFormat(same.id) == null &&
+            (same.source != DataSource.GARMIN || format == RawFormat.FIT)
+        if (!takesFile) return ImportResult(same, ImportOutcome.ALREADY_THERE)
+        val raw = RawFile(format!!, bytes)
+        // Parsed before it is stored, so a file that cannot be read leaves nothing behind.
+        val parsed = if (same.hasTrack) null else parseRawFile(same.id, raw, fileName).keeping(same)
+        storeImported(same, format, bytes, copyToFolder)
+        parsed?.let { save(it) }
+        return ImportResult(same, ImportOutcome.KEPT_AS_ORIGINAL)
+    }
+
+    private suspend fun storeImported(activity: Activity, format: RawFormat, bytes: ByteArray, copyToFolder: Boolean) {
+        if (copyToFolder) keepRawFile(activity, format, bytes)
+        else withContext(Dispatchers.IO) { storeRawFile(activity.id, format, bytes) }
+    }
+
+    /** A stored activity (trash included) that is [activity] by start time and duration. */
+    private suspend fun findSameActivity(activity: Activity): Activity? {
+        val start = activity.startTimeMillis
+        return db.activities().startingBetween(start - SAME_START_MILLIS, start + SAME_START_MILLIS)
+            .map { it.toModel() }
+            .filter { sameActivity(it, activity) }
+            .minByOrNull { kotlin.math.abs(it.startTimeMillis - start) }
     }
 
     suspend fun removeDemoActivities() {
@@ -987,7 +1045,10 @@ class ActivityRepository(
             present.filterKeys { name ->
                 name.endsWith(PARTIAL_SUFFIX) && activityIdFromMirrorName(name.removeSuffix(PARTIAL_SUFFIX)) != null
             }.values.forEach { runCatching { folder.delete(it.id) } }
-            val inFolder = present.mapNotNullTo(HashSet()) { (name, file) -> folderActivityId(name, file) }
+            val inFolder = present.keys.mapNotNullTo(HashSet()) { activityIdFromMirrorName(it) }
+            // Files put there by hand keep their names; their content says which ones are in.
+            val handPlaced = present.filter { (name, _) -> isActivityFile(name) && activityIdFromMirrorName(name) == null }
+                .values.mapNotNullTo(HashSet()) { runCatching { sha256Hex(folder.read(it.id)) }.getOrNull() }
             val todo = rawStore.ids().filter { it !in inFolder }.mapNotNull { id ->
                 val activity = db.activities().byId(id)?.toModel() ?: return@mapNotNull null
                 val format = rawStore.format(id) ?: return@mapNotNull null
@@ -998,6 +1059,7 @@ class ActivityRepository(
                 ensureActive()
                 progress(i, todo.size)
                 val raw = rawStore.read(activity.id) ?: return@forEachIndexed
+                if (sha256Hex(raw.bytes) in handPlaced) return@forEachIndexed
                 folder.write(mirrorFileName(activity.id, activity.startTimeMillis, format), raw.bytes)
                 copied++
             }
@@ -1015,9 +1077,7 @@ class ActivityRepository(
     suspend fun importRawFilesFromFolder(progress: (done: Int, total: Int) -> Unit = { _, _ -> }): FolderImport =
         withContext(Dispatchers.IO) {
             val folder = rawFolder() ?: error("Choose a folder first")
-            val files = folder.list().filterKeys { name ->
-                !name.endsWith(PARTIAL_SUFFIX) && RawFormat.fromExtension(name.substringAfterLast('.', "")) != null
-            }.toSortedMap()
+            val files = folder.list().filterKeys(::isActivityFile).toSortedMap()
             val deleted = db.activities().deletedIds().toHashSet()
             val counts = IntArray(FolderOutcome.entries.size)
             val failed = mutableListOf<String>()
@@ -1046,25 +1106,21 @@ class ActivityRepository(
         file: FolderFile,
         deleted: Set<String>,
     ): FolderOutcome {
-        val knownId = folderActivityId(name, file)
-        if (knownId != null && alreadyComplete(knownId, deleted)) return FolderOutcome.SKIPPED
+        val id = activityIdFromMirrorName(name)
+            // Put there by hand: imported like any file, so a duplicate is caught the same way.
+            ?: return importBytes(folder.read(file.id), name, copyToFolder = false).outcome.toFolderOutcome()
+        if (alreadyComplete(id, deleted)) return FolderOutcome.SKIPPED
         val bytes = folder.read(file.id)
         val format = rawFormatOf(bytes, name) ?: return FolderOutcome.SKIPPED
-        val id = knownId ?: ActivityFileParser.idFor(name, bytes)
-        if (alreadyComplete(id, deleted)) return FolderOutcome.SKIPPED
         val existing = db.activities().byId(id)?.toModel()
-        val raw = RawFile(format, bytes)
-        // A name Overprint gave the file says nothing about the activity; one a person gave may.
-        val givenName = name.takeIf { activityIdFromMirrorName(name) == null }
-        // Parsed before it is stored, so a file that cannot be read leaves nothing behind.
-        val parsed = when {
-            existing == null -> parseRawFile(id, raw, givenName)
-            !existing.hasTrack -> parseRawFile(id, raw, givenName).keeping(existing)
-            else -> null
-        }
+            // Missing: recreated unless the same activity is there under another id.
+            ?: return importBytes(bytes, name, copyToFolder = false, forcedId = id).outcome.toFolderOutcome()
+        // Parsed before it is stored, so a file that cannot be read leaves nothing behind. The
+        // name Overprint gave the file says nothing about the activity, so its content names it.
+        val parsed = if (existing.hasTrack) null else parseRawFile(id, RawFile(format, bytes)).keeping(existing)
         withContext(Dispatchers.IO) { storeRawFile(id, format, bytes) }
         parsed?.let { save(it) }
-        return if (existing == null) FolderOutcome.ADDED else FolderOutcome.RESTORED
+        return FolderOutcome.RESTORED
     }
 
     /** Whether [id] needs nothing from the folder: in the trash, or stored with its file and a track. */
@@ -1074,12 +1130,9 @@ class ActivityRepository(
         return existing.hasTrack && rawStore.has(id)
     }
 
-    /**
-     * The activity a folder file belongs to: from the name Overprint gave it, or for a file put
-     * there by hand, the id importing it gives (which needs only its name and size).
-     */
-    private fun folderActivityId(name: String, file: FolderFile): String? =
-        activityIdFromMirrorName(name) ?: file.size.takeIf { it >= 0 }?.let { ActivityFileParser.idFor(name, it) }
+    /** A FIT, GPX or TCX file in the folder, not one still being written. */
+    private fun isActivityFile(name: String): Boolean =
+        !name.endsWith(PARTIAL_SUFFIX) && RawFormat.fromExtension(name.substringAfterLast('.', "")) != null
 
     private suspend fun rawFolder(): RawFolder? {
         val uri = settings.settings.first().rawFolderUri
@@ -1218,10 +1271,46 @@ private const val FIT_DOWNLOAD_PAUSE_MILLIS = 1_000L
 
 data class RawFilesSummary(val stored: Int, val garminMissing: Int)
 
+/** How far apart two starts may be for [sameActivity]. */
+private const val SAME_START_MILLIS = 60_000L
+
+/**
+ * Whether [a] and [b] are one activity recorded in two files: they start within a minute and
+ * their durations differ by at most 10 % (at least 2 minutes). The sport is not compared: a GPX
+ * file's sport is only guessed from its name.
+ */
+internal fun sameActivity(a: Activity, b: Activity): Boolean {
+    if (kotlin.math.abs(a.startTimeMillis - b.startTimeMillis) > SAME_START_MILLIS) return false
+    val longer = maxOf(a.durationSeconds, b.durationSeconds)
+    return kotlin.math.abs(a.durationSeconds - b.durationSeconds) <= maxOf(120.0, longer * 0.10)
+}
+
+/** What importing one file did, and the activity it concerns (the new one, or the one already there). */
+data class ImportResult(val activity: Activity, val outcome: ImportOutcome)
+
+enum class ImportOutcome {
+    ADDED,
+
+    /** Overprint already has this activity, with its own original file. */
+    ALREADY_THERE,
+
+    /** Overprint already has this activity, which had no original file: this file became it. */
+    KEPT_AS_ORIGINAL,
+
+    /** The activity is in the trash; it stays there. */
+    IN_TRASH,
+}
+
 /** What Import from folder did: files that completed an activity, new activities, and files left alone. */
 data class FolderImport(val restored: Int, val added: Int, val skipped: Int, val failed: List<String>)
 
 private enum class FolderOutcome { RESTORED, ADDED, SKIPPED }
+
+private fun ImportOutcome.toFolderOutcome() = when (this) {
+    ImportOutcome.ADDED -> FolderOutcome.ADDED
+    ImportOutcome.KEPT_AS_ORIGINAL -> FolderOutcome.RESTORED
+    ImportOutcome.ALREADY_THERE, ImportOutcome.IN_TRASH -> FolderOutcome.SKIPPED
+}
 
 /**
  * A freshly parsed copy of [existing], for storing over it: the parsed track, laps, splits and
